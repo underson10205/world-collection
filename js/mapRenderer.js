@@ -501,8 +501,7 @@ window.WC_MAP = (() => {
       ctx.restore();
     }
 
-    const curPlayer = state.players[state.currentPlayerIndex];
-    const missionTargetId = curPlayer?.mission?.targetCityId;
+    const missionTargetId = state.destination?.cityId || state.players[state.currentPlayerIndex]?.mission?.targetCityId;
 
     // 6. Draw Intermediate Blue / Yellow / Red 3D Spaces first
     for (const n of BOARD.NODE_LIST) {

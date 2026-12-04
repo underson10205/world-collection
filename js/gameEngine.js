@@ -61,8 +61,24 @@ window.WC_ENGINE = (() => {
     };
   }
 
+  function generateSharedDestination(excludeCityIds = []) {
+    const excluded = new Set(excludeCityIds);
+    const candidates = BOARD.CITIES.filter(c => !excluded.has(c.id));
+    const pool = candidates.length > 0 ? candidates : BOARD.CITIES;
+    const target = pool[Math.floor(Math.random() * pool.length)];
+    const reward = [8000, 10000, 12000, 15000][Math.floor(Math.random() * 4)];
+    return {
+      cityId: target.id,
+      cityName: target.name,
+      region: target.region,
+      reward
+    };
+  }
+
   function newGame(playerConfigs) {
     const players = playerConfigs.map((cfg, idx) => createPlayer(idx, cfg.name, cfg.avatarId));
+    const startIds = players.map(p => p.nodeId);
+    const dest = generateSharedDestination(startIds);
     state = {
       version: 1,
       turn: 1,
@@ -70,9 +86,10 @@ window.WC_ENGINE = (() => {
       phase: 'turn_start', // turn_start | ready | choosing_move | moving | resolving | city | finished
       extraDiceThisTurn: 0,
       lotteryLeftThisTurn: 3,
+      destination: dest,
       winnerId: null,
       players,
-      log: ['🌍 ワールドコレクションの旅がスタート！193カ国コンプリートをめざそう！'],
+      log: [`🌍 ワールドコレクション出発！最初の共通目的地は「🎯 ${dest.cityName}」（賞金 ${dest.reward.toLocaleString()}G＋特別ルーレット）！`],
       updatedAt: Date.now()
     };
     saveAuto();
@@ -80,7 +97,13 @@ window.WC_ENGINE = (() => {
   }
 
   function getState() { return state; }
-  function setState(s) { state = s; return state; }
+  function setState(s) {
+    if (s && !s.destination) {
+      s.destination = generateSharedDestination((s.players || []).map(p => p.nodeId));
+    }
+    state = s;
+    return state;
+  }
   function getCurrentPlayer() { return state ? state.players[state.currentPlayerIndex] : null; }
 
   function addLog(msg) {
@@ -271,6 +294,35 @@ window.WC_ENGINE = (() => {
         slots.push({ kind: 'country', countryId: c.id, name: c.name, rarity: c.rarity });
       }
     }
+    return slots;
+  }
+
+  // Special Golden Destination Roulette (Rare+ guaranteed, 2 Legends, 3 Super Rares, 2 Rares, 1 Premium Item!)
+  function buildSpecialDestinationRouletteSlots(player) {
+    const owned = new Set(Object.keys(player?.cards || {}).filter(k => player.cards[k] > 0));
+    const pickFromRarity = (rarity, used) => {
+      const all = DATA.COUNTRIES.filter(c => c.rarity === rarity && !used.has(c.id));
+      const unowned = all.filter(c => !owned.has(c.id));
+      const pool = unowned.length > 0 ? unowned : (all.length > 0 ? all : DATA.COUNTRIES);
+      const picked = pool[Math.floor(Math.random() * pool.length)];
+      used.add(picked.id);
+      return { kind: 'country', countryId: picked.id, name: picked.name, rarity: picked.rarity };
+    };
+
+    const used = new Set();
+    const premItemIds = ['supersonic', 'plane_warp', 'jet'];
+    const premItem = IP.ITEMS[premItemIds[Math.floor(Math.random() * premItemIds.length)]];
+
+    const slots = [
+      pickFromRarity('legend', used),
+      pickFromRarity('super_rare', used),
+      pickFromRarity('rare', used),
+      pickFromRarity('super_rare', used),
+      pickFromRarity('legend', used),
+      pickFromRarity('rare', used),
+      pickFromRarity('super_rare', used),
+      { kind: 'item', itemId: premItem.id, name: premItem.name, icon: premItem.icon, color: premItem.color }
+    ];
     return slots;
   }
 
@@ -560,9 +612,11 @@ window.WC_ENGINE = (() => {
     giveItem,
     useItem,
     generateMission,
+    generateSharedDestination,
     processTurnStart,
     rollDice,
     buildTreasureRouletteSlots,
+    buildSpecialDestinationRouletteSlots,
     generateCityShop,
     generateQuiz,
     rollRandomEvent,

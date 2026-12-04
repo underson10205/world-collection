@@ -656,10 +656,10 @@
       if (p) MAP.focusNode(p.nodeId, 0.82);
     };
     $('bar-mission').onclick = () => {
-      const p = getMyPlayer();
-      if (p && p.mission) {
+      const dest = ENGINE.getState()?.destination;
+      if (dest) {
         AUDIO.playClick();
-        MAP.focusNode(p.mission.targetCityId, 0.85);
+        MAP.focusNode(dest.cityId, 0.85);
       }
     };
 
@@ -729,8 +729,8 @@
       $('bar-name').textContent = me.name;
       $('bar-money').textContent = `${me.money.toLocaleString()} G`;
       $('bar-cards').textContent = `🃏 ${ENGINE.getUniqueCardCount(me)} / ${DATA.TOTAL_COUNTRIES}`;
-      if (me.mission) {
-        $('bar-mission-text').textContent = `${me.mission.targetCityName}へ「${me.mission.itemName}」を届ける（賞金 ${me.mission.reward.toLocaleString()}G）`;
+      if (st.destination) {
+        $('bar-mission-text').textContent = `🎯 みんなの目的地：${st.destination.cityName}（一番乗りで ${st.destination.reward.toLocaleString()}G＋特別カードルーレット！）`;
       }
 
       const itemCount = Object.values(me.items).reduce((a, b) => a + b, 0);
@@ -1124,12 +1124,12 @@
       <div class="shop-grid">
         ${BOARD.CITIES.map(c => {
           const reg = DATA.getRegionInfo(c.region);
-          const isMission = player.mission && player.mission.targetCityId === c.id;
+          const isMission = ENGINE.getState().destination && ENGINE.getState().destination.cityId === c.id;
           return `
             <button class="btn btn-secondary warp-city-btn" data-cid="${c.id}" style="justify-content:flex-start;border-color:${isMission ? '#ef4444' : reg.color};background:${isMission ? '#fef2f2' : '#fff'};">
               <span>${reg.icon}</span>
               <div style="text-align:left;">
-                <div style="font-weight:900;">${c.name} ${isMission ? '📦目的地!' : ''}</div>
+                <div style="font-weight:900;">${c.name} ${isMission ? '🎯目的地!' : ''}</div>
                 <div style="font-size:11px;color:#64748b;">${reg.name}</div>
               </div>
             </button>
@@ -1468,34 +1468,41 @@
   }
 
   // ================= DOKAPON-STYLE TREASURE ROULETTE =================
-  function runTreasureRouletteModal(player, region, onDone) {
-    const slots = ENGINE.buildTreasureRouletteSlots(region);
+  function runTreasureRouletteModal(player, region, onDone, opts = {}) {
+    const isSpecial = !!opts.special;
+    const slots = isSpecial
+      ? ENGINE.buildSpecialDestinationRouletteSlots(player)
+      : ENGINE.buildTreasureRouletteSlots(region);
     const winIdx = Math.floor(Math.random() * slots.length);
 
     const gridHtml = slots.map((s, i) => {
       if (s.kind === 'country') {
         const rInfo = DATA.getRarityInfo(s.rarity);
         return `
-          <div class="roulette-slot" id="rslot-${i}">
+          <div class="roulette-slot" id="rslot-${i}" style="${isSpecial ? 'border-color:#f59e0b;background:#fffbeb;' : ''}">
             <img src="${BALL.getBallDataURL(s.countryId, 80)}" alt="${s.name}" />
             <div class="slot-name">${s.name}</div>
-            <div class="slot-rarity" style="color:${rInfo.color};">${rInfo.stars}</div>
+            <div class="slot-rarity" style="color:${rInfo.color};">${rInfo.label}</div>
           </div>
         `;
       }
       return `
-        <div class="roulette-slot" id="rslot-${i}">
+        <div class="roulette-slot" id="rslot-${i}" style="${isSpecial ? 'border-color:#f59e0b;background:#fffbeb;' : ''}">
           <div class="slot-emoji">${s.icon}</div>
           <div class="slot-name">${s.name}</div>
-          <div class="slot-rarity" style="color:${s.color};">便利カード</div>
+          <div class="slot-rarity" style="color:${s.color};">${isSpecial ? '豪華便利カード' : '便利カード'}</div>
         </div>
       `;
     }).join('');
 
     openModal({
-      title: `🎁 宝箱カードルーレット！（${DATA.getRegionInfo(region).name}エリア）`,
+      title: isSpecial
+        ? '✨🏆 目的地到着！特別ゴールデンカードルーレット！！'
+        : `🎁 宝箱カードルーレット！（${DATA.getRegionInfo(region).name}エリア）`,
       bodyHtml: `
-        <p style="text-align:center;font-weight:800;color:#475569;">どれが当たるか完全運まかせ！ドキドキのルーレットスタート！</p>
+        <p style="text-align:center;font-weight:800;color:${isSpecial ? '#b45309' : '#475569'};">
+          ${isSpecial ? 'レア以上確定＆超レア(★★★★)も入った超豪華ルーレット！！完全運まかせでスタート！' : 'どれが当たるか完全運まかせ！ドキドキのルーレットスタート！'}
+        </p>
         <div class="roulette-grid">${gridHtml}</div>
         <div id="roulette-result-area"></div>
       `,
@@ -1790,35 +1797,56 @@
 
   // ================= CITY HUB =================
   function handleCityArrival(player, cityNode) {
-    if (player.mission && player.mission.targetCityId === cityNode.id) {
-      const reward = player.mission.reward;
-      const itemName = player.mission.itemName;
+    const st = ENGINE.getState();
+    if (st.destination && st.destination.cityId === cityNode.id) {
+      const reward = st.destination.reward;
       player.money += reward;
       player.stats.missionsDone++;
-      player.mission = ENGINE.generateMission(cityNode.id);
+      const nextDest = ENGINE.generateSharedDestination([cityNode.id]);
+      st.destination = nextDest;
+
       AUDIO.playFanfare();
-      ENGINE.addLog(`📦 ${player.name}が${cityNode.name}へおつかい達成！+${reward.toLocaleString()}G！`);
-      pushStateToNetwork();
+      ENGINE.addLog(`🏆 ${player.name}が目的地「${cityNode.name}」に一番乗り！+${reward.toLocaleString()}G ＆ 特別ルーレット！次の目的地は「🎯 ${nextDest.cityName}」！`);
+      pushStateToNetwork('global_event', {
+        badge: '🎯 目的地いちばんのり速報！',
+        icon: '🏆',
+        color: '#d97706',
+        bg: '#fffbeb',
+        title: `${player.name}が「${cityNode.name}」に到着！！`,
+        desc: `到着賞金 ${reward.toLocaleString()}G と特別ゴールデンカードルーレットを獲得したよ！`,
+        resultHtml: `🎯 次の共通目的地は「${nextDest.cityName}」（賞金 ${nextDest.reward.toLocaleString()}G）に決定！！`,
+        sound: 'fanfare'
+      });
       updateHUD();
 
       openModal({
-        title: `📦 おつかいミッション達成！！`,
+        title: `🏆🎉 目的地「${cityNode.name}」一番乗り到着！！`,
         bodyHtml: `
           <div style="text-align:center;padding:14px;">
-            <div style="font-size:48px;">🎊📦✈️</div>
-            <p style="font-size:18px;font-weight:900;margin-top:8px;">${cityNode.name}に「${itemName}」を届けたよ！</p>
-            <div style="font-size:24px;font-weight:900;color:#d97706;margin:10px 0;">賞金 ＋${reward.toLocaleString()} G！！</div>
+            <div style="font-size:52px;">🎊🏆✈️</div>
+            <p style="font-size:19px;font-weight:900;margin-top:8px;">おめでとう！${player.name}が目的地に一番乗りしたよ！</p>
+            <div style="font-size:26px;font-weight:900;color:#d97706;margin:10px 0;">到着賞金 ＋${reward.toLocaleString()} G！！</div>
+            <div style="background:#fef3c7;border:2px solid #f59e0b;padding:10px;border-radius:12px;font-size:15px;font-weight:900;color:#92400e;margin-bottom:10px;">
+              ✨ さらに今から「特別ゴールデンカードルーレット」がまわせるよ！
+            </div>
             <div style="background:#eff6ff;padding:10px;border-radius:12px;font-size:14px;font-weight:800;color:#1d4ed8;">
-              次のおつかい：${player.mission.targetCityName}へ「${player.mission.itemName}」を届けよう（${player.mission.reward.toLocaleString()}G）
+              🎯 次の共通目的地：${nextDest.cityName}（賞金 ${nextDest.reward.toLocaleString()}G＋特別ルーレット）
             </div>
           </div>
         `,
-        footerHtml: `<button id="btn-mission-ok" class="btn btn-primary btn-lg">町でショッピングする！</button>`
+        footerHtml: `<button id="btn-dest-roulette" class="btn btn-gold btn-xl">🎰 特別カードルーレットをまわす！！</button>`
       });
-      $('btn-mission-ok').onclick = () => {
+      $('btn-dest-roulette').onclick = () => {
         AUDIO.playClick();
         closeModal();
-        openCityHubModal(player, cityNode);
+        runTreasureRouletteModal(player, cityNode.region, () => {
+          if (ENGINE.getState().phase === 'finished') {
+            pushStateToNetwork();
+            showVictoryModal();
+          } else {
+            openCityHubModal(player, cityNode);
+          }
+        }, { special: true });
       };
       return;
     }
