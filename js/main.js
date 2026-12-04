@@ -1285,6 +1285,7 @@
             <div class="trade-card-list">
               ${ownedIds.length === 0 ? '<div style="font-size:12px;color:#94a3b8;padding:10px;">カードがありません</div>' : ownedIds.map(cid => {
                 const c = DATA.getCountry(cid);
+                const rInfo = DATA.getRarityInfo(c.rarity);
                 const have = player.cards[cid];
                 const sel = offer.cards[cid] || 0;
                 const isPartnerNew = !partner.cards[cid];
@@ -1292,9 +1293,12 @@
                   <div class="trade-card-row" style="${sel > 0 ? 'border-color:#2563eb;background:#eff6ff;' : ''}">
                     <div style="display:flex;align-items:center;gap:6px;min-width:0;">
                       <img src="${BALL.getBallDataURL(cid, 48)}" />
-                      <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                        ${c.name} <span style="color:#64748b;">(持:${have})</span>
-                        ${isPartnerNew ? '<span style="color:#ef4444;font-size:10px;">相手未所持!</span>' : ''}
+                      <div style="min-width:0;line-height:1.25;">
+                        <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                          ${c.name} <span style="color:#64748b;">(持:${have})</span>
+                          ${isPartnerNew ? '<span style="color:#ef4444;font-size:10px;">相手未所持!</span>' : ''}
+                        </div>
+                        <div style="font-size:10px;font-weight:900;color:${rInfo.color};">${rInfo.label}</div>
                       </div>
                     </div>
                     <div style="display:flex;align-items:center;gap:4px;">
@@ -1419,7 +1423,12 @@
     const fmtOffer = (of) => {
       const parts = [];
       for (const [cid, qty] of Object.entries(of.cards || {})) {
-        if (qty > 0) parts.push(`${DATA.getCountry(cid)?.name || cid} ×${qty}`);
+        if (qty > 0) {
+          const c = DATA.getCountry(cid);
+          const rInfo = c ? DATA.getRarityInfo(c.rarity) : null;
+          const rTag = rInfo ? ` <span style="color:${rInfo.color};font-size:12px;">(${rInfo.label})</span>` : '';
+          parts.push(`${c?.name || cid}${rTag} ×${qty}`);
+        }
       }
       if (of.money > 0) parts.push(`💰 ${of.money.toLocaleString()}G`);
       return parts.length ? parts.join('、') : 'なし';
