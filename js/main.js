@@ -1,0 +1,1666 @@
+// World Collection - Main UI Controller & Game Flow
+(() => {
+  const DATA = window.WC_DATA;
+  const BOARD = window.WC_BOARD;
+  const IP = window.WC_ITEMS_PETS;
+  const ENGINE = window.WC_ENGINE;
+  const MAP = window.WC_MAP;
+  const BALL = window.WC_BALL;
+  const PETR = window.WC_PET_RENDERER;
+  const AUDIO = window.WC_AUDIO;
+
+  // Title setup state
+  let setupCount = 2;
+  let setupPlayers = [
+    { name: 'プレイヤー1', avatarIdx: 0 },
+    { name: 'プレイヤー2', avatarIdx: 1 },
+    { name: 'プレイヤー3', avatarIdx: 2 },
+    { name: 'プレイヤー4', avatarIdx: 3 }
+  ];
+
+  let currentReachable = null; // Map<nodeId, path[]>
+  let rafId = null;
+  let lastFrame = 0;
+
+  // DOM helpers
+  const $ = (id) => document.getElementById(id);
+
+  // ================= MODAL SYSTEM =================
+  function openModal({ title, bodyHtml, footerHtml = '', closable = false, onClose = null }) {
+    $('modal-title').textContent = title;
+    $('modal-body').innerHTML = bodyHtml;
+    $('modal-footer').innerHTML = footerHtml;
+    const closeBtn = $('modal-close');
+    closeBtn.classList.toggle('hidden', !closable);
+    closeBtn.onclick = () => {
+      AUDIO.playClick();
+      closeModal();
+      if (onClose) onClose();
+    };
+    $('modal-backdrop').classList.remove('hidden');
+  }
+
+  function closeModal() {
+    $('modal-backdrop').classList.add('hidden');
+  }
+
+  function showBanner(text) {
+    const el = $('map-banner');
+    if (!text) {
+      el.classList.add('hidden');
+    } else {
+      el.textContent = text;
+      el.classList.remove('hidden');
+    }
+  }
+
+  // ================= TITLE SCREEN =================
+  function initTitleScreen() {
+    // Pet preview strip
+    $('title-pet-strip').innerHTML = IP.PET_LIST.map(p => `
+      <div class="pet-preview-chip">
+        <img src="${PETR.getPetDataURL(p.id, 64)}" alt="${p.name}" />
+        <span>${p.name}</span>
+      </div>
+    `).join('');
+
+    // Auto-save resume check
+    const autoSum = ENGINE.getSlotSummary('auto');
+    if (autoSum) {
+      $('resume-box').classList.remove('hidden');
+      const dtStr = new Date(autoSum.updatedAt).toLocaleString('ja-JP');
+      const pStr = autoSum.players.map(p => `${p.name}(${p.cards}/193)`).join('・');
+      $('resume-info').innerHTML = `<div>💾 オートセーブあり（${autoSum.turn}ターン目 / ${dtStr}）</div><div>${pStr}</div>`;
+    } else {
+      $('resume-box').classList.add('hidden');
+    }
+
+    // Player count pills
+    $('player-count-pills').querySelectorAll('.pill').forEach(btn => {
+      btn.onclick = () => {
+        AUDIO.playClick();
+        setupCount = Number(btn.dataset.count);
+        $('player-count-pills').querySelectorAll('.pill').forEach(b => b.classList.toggle('active', b === btn));
+        renderSetupPlayers();
+      };
+    });
+
+    renderSetupPlayers();
+
+    $('btn-start-new').onclick = () => {
+      AUDIO.playFanfare();
+      const configs = setupPlayers.slice(0, setupCount).map((sp, i) => ({
+        name: (sp.name || '').trim() || `プレイヤー${i + 1}`,
+        avatarId: IP.AVATAR_CHOICES[sp.avatarIdx % IP.AVATAR_CHOICES.length].id
+      }));
+      ENGINE.newGame(configs);
+      enterGameScreen();
+    };
+
+    $('btn-resume-auto').onclick = () => {
+      AUDIO.playClick();
+      const s = ENGINE.loadAuto();
+      if (s) {
+        ENGINE.setState(s);
+        enterGameScreen(true);
+      }
+    };
+
+    $('btn-open-load-title').onclick = () => {
+      AUDIO.playClick();
+      openSaveLoadModal(true);
+    };
+  }
+
+  function renderSetupPlayers() {
+    const list = $('player-setup-list');
+    list.innerHTML = '';
+    for (let i = 0; i < setupCount; i++) {
+      const sp = setupPlayers[i];
+      const av = IP.AVATAR_CHOICES[sp.avatarIdx % IP.AVATAR_CHOICES.length];
+      const div = document.createElement('div');
+      div.className = 'player-setup-item';
+      div.innerHTML = `
+        <button class="setup-avatar-btn" title="タップでキャラ変更" style="border-color:${IP.PLAYER_COLORS[i]}">
+          <img src="${BALL.getBallDataURL(av.id, 96)}" alt="${av.name}" />
+        </button>
+        <div style="flex:1;min-width:0;text-align:left;">
+          <input class="setup-name-input" type="text" maxlength="10" value="${sp.name}" />
+          <div class="setup-avatar-hint">${av.name}（アイコンを押して変更）</div>
+        </div>
+      `;
+      div.querySelector('.setup-avatar-btn').onclick = () => {
+        AUDIO.playClick();
+        sp.avatarIdx = (sp.avatarIdx + 1) % IP.AVATAR_CHOICES.length;
+        renderSetupPlayers();
+      };
+      div.querySelector('.setup-name-input').oninput = (e) => {
+        sp.name = e.target.value;
+      };
+      list.appendChild(div);
+    }
+  }
+
+  // ================= GAME SCREEN INIT =================
+  function enterGameScreen(isResume = false) {
+    $('title-screen').classList.remove('active');
+    $('game-screen').classList.add('active');
+
+    MAP.init($('world-canvas'), handleMapNodeClick);
+    bindGameButtons();
+
+    const p = ENGINE.getCurrentPlayer();
+    if (p) MAP.focusNode(p.nodeId, 0.78);
+
+    updateHUD();
+    startRenderLoop();
+
+    const st = ENGINE.getState();
+    if (st.phase === 'finished') {
+      showVictoryModal();
+    } else if (!isResume || st.phase === 'turn_start') {
+      beginTurn();
+    } else {
+      st.phase = 'ready';
+      updateHUD();
+      showBanner(`${p.name}のターン！サイコロをふろう！`);
+    }
+  }
+
+  function startRenderLoop() {
+    if (rafId) cancelAnimationFrame(rafId);
+    lastFrame = performance.now();
+    const loop = (now) => {
+      const dt = Math.min(0.05, (now - lastFrame) / 1000);
+      lastFrame = now;
+      MAP.render(ENGINE.getState(), dt);
+      rafId = requestAnimationFrame(loop);
+    };
+    rafId = requestAnimationFrame(loop);
+  }
+
+  function bindGameButtons() {
+    $('btn-zoom-in').onclick = () => { AUDIO.playClick(); MAP.zoomBy(1.22); };
+    $('btn-zoom-out').onclick = () => { AUDIO.playClick(); MAP.zoomBy(0.82); };
+    $('btn-fit-world').onclick = () => { AUDIO.playClick(); MAP.fitWorld(); };
+    $('btn-focus-me').onclick = () => {
+      AUDIO.playClick();
+      const p = ENGINE.getCurrentPlayer();
+      if (p) MAP.focusNode(p.nodeId, 0.85);
+    };
+    $('bar-mission').onclick = () => {
+      const p = ENGINE.getCurrentPlayer();
+      if (p && p.mission) {
+        AUDIO.playClick();
+        MAP.focusNode(p.mission.targetCityId, 0.9);
+      }
+    };
+
+    $('btn-roll-dice').onclick = () => handleRollDice(1);
+    $('btn-use-item').onclick = () => openItemModal();
+    $('btn-cancel-move').onclick = () => {
+      AUDIO.playClick();
+      currentReachable = null;
+      MAP.setReachable(null);
+      ENGINE.getState().phase = 'ready';
+      updateHUD();
+    };
+
+    $('btn-open-dex').onclick = () => { AUDIO.playClick(); openDexModal(); };
+    $('btn-open-pets').onclick = () => { AUDIO.playClick(); openPetsModal(); };
+    $('btn-open-save').onclick = () => { AUDIO.playClick(); openSaveLoadModal(false); };
+    $('btn-toggle-mute').onclick = () => {
+      const m = AUDIO.toggleMute();
+      $('btn-toggle-mute').textContent = m ? '🔇' : '🔊';
+    };
+  }
+
+  // ================= HUD UPDATE =================
+  function updateHUD() {
+    const st = ENGINE.getState();
+    if (!st) return;
+    const cur = ENGINE.getCurrentPlayer();
+
+    $('hud-turn').textContent = st.turn;
+
+    // Players strip
+    $('hud-players').innerHTML = st.players.map((p, i) => {
+      const count = ENGINE.getUniqueCardCount(p);
+      const petIcons = p.pets.map(pid => IP.PETS[pid]?.emoji || '').join('');
+      return `
+        <div class="hud-p-card ${i === st.currentPlayerIndex ? 'active' : ''}" data-pidx="${i}">
+          <img src="${BALL.getBallDataURL(p.avatarId, 64)}" alt="" />
+          <div class="hud-p-meta">
+            <div class="hud-p-name" style="color:${i === st.currentPlayerIndex ? '#fde047' : '#fff'}">${p.name} ${petIcons}</div>
+            <div class="hud-p-sub">💰${p.money.toLocaleString()}G ・ 🃏${count}/${DATA.TOTAL_COUNTRIES}</div>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    $('hud-players').querySelectorAll('.hud-p-card').forEach(el => {
+      el.onclick = () => {
+        const p = st.players[Number(el.dataset.pidx)];
+        if (p) MAP.focusNode(p.nodeId, 0.85);
+      };
+    });
+
+    // Event log
+    $('log-list').innerHTML = st.log.slice(0, 6).map(line => `<li>${line}</li>`).join('');
+
+    // Bottom bar
+    if (cur) {
+      $('bar-avatar').src = BALL.getBallDataURL(cur.avatarId, 96);
+      $('bar-avatar').style.borderColor = cur.color;
+      $('bar-name').textContent = cur.name;
+      $('bar-money').textContent = `${cur.money.toLocaleString()} G`;
+      $('bar-cards').textContent = `🃏 ${ENGINE.getUniqueCardCount(cur)} / ${DATA.TOTAL_COUNTRIES}`;
+      if (cur.mission) {
+        $('bar-mission-text').textContent = `${cur.mission.targetCityName}へ「${cur.mission.itemName}」を届ける（賞金 ${cur.mission.reward.toLocaleString()}G）`;
+      }
+
+      const itemCount = Object.values(cur.items).reduce((a, b) => a + b, 0);
+      $('bar-item-count').textContent = itemCount;
+
+      const isReady = st.phase === 'ready';
+      const isChoosing = st.phase === 'choosing_move';
+      const totalDice = 1 + (st.extraDiceThisTurn || 0);
+      $('btn-roll-dice').textContent = totalDice > 1 ? `🎲 サイコロをふる！(シャチ効果で${totalDice}個!)` : '🎲 サイコロをふる！';
+      $('btn-roll-dice').disabled = !isReady;
+      $('btn-use-item').disabled = !isReady || itemCount === 0;
+      $('btn-cancel-move').classList.toggle('hidden', !isChoosing);
+    }
+  }
+
+  // ================= TURN FLOW =================
+  function beginTurn() {
+    const st = ENGINE.getState();
+    const p = ENGINE.getCurrentPlayer();
+    if (!p) return;
+
+    MAP.focusNode(p.nodeId, 0.82);
+    const events = ENGINE.processTurnStart();
+    updateHUD();
+
+    if (events.length > 0) {
+      showTurnStartEventsModal(events, () => {
+        if (ENGINE.getState().phase === 'finished') {
+          showVictoryModal();
+        } else {
+          updateHUD();
+          showBanner(`${p.name}のターン！サイコロをふるか、便利カードをつかおう！`);
+        }
+      });
+    } else {
+      showBanner(`${p.name}のターン！サイコロをふろう！`);
+    }
+  }
+
+  function showTurnStartEventsModal(events, onDone) {
+    const hasHatch = events.some(e => e.type === 'egg_hatch');
+    if (hasHatch) AUDIO.playHatch();
+    else AUDIO.playCoin();
+
+    const rows = events.map(ev => `
+      <div style="display:flex;align-items:center;gap:14px;background:#fdf2f8;border:2px solid #f9a8d4;border-radius:14px;padding:12px;margin-bottom:10px;">
+        <img src="${PETR.getPetDataURL(ev.petId, 96)}" style="width:72px;height:72px;" />
+        <div>
+          <div style="font-weight:900;font-size:16px;color:#be185d;">${ev.title}</div>
+          <div style="font-size:14px;font-weight:700;margin-top:3px;">${ev.text}</div>
+          ${ev.bonuses && ev.bonuses.length ? `<div style="margin-top:6px;color:#b45309;font-weight:900;">${ev.bonuses.join('<br>')}</div>` : ''}
+        </div>
+      </div>
+    `).join('');
+
+    openModal({
+      title: '🧸 ペットたちのサポート！',
+      bodyHtml: rows,
+      footerHtml: `<button id="btn-pet-ev-ok" class="btn btn-primary btn-lg">やったね！つぎへ</button>`
+    });
+    $('btn-pet-ev-ok').onclick = () => {
+      AUDIO.playClick();
+      closeModal();
+      onDone();
+    };
+  }
+
+  // ================= DICE & MOVEMENT =================
+  function handleRollDice(baseDiceCount) {
+    const st = ENGINE.getState();
+    const p = ENGINE.getCurrentPlayer();
+    if (!p || st.phase !== 'ready') return;
+
+    const diceCount = baseDiceCount + (st.extraDiceThisTurn || 0);
+    st.extraDiceThisTurn = 0;
+    AUDIO.playDice();
+
+    const { rolls, sum } = ENGINE.rollDice(diceCount);
+    const paths = BOARD.findReachablePaths(p.nodeId, sum);
+    currentReachable = paths;
+    st.phase = 'choosing_move';
+    MAP.setReachable(paths);
+    updateHUD();
+
+    const diceStr = rolls.map(r => `[${r}]`).join(' + ');
+    showBanner(`🎲 ${diceStr} ＝ ${sum}マス進む！光っているマスをクリックしてね！`);
+    MAP.focusNode(p.nodeId, 0.65);
+  }
+
+  function handleMapNodeClick(nodeId) {
+    const st = ENGINE.getState();
+    if (st.phase !== 'choosing_move' || !currentReachable || !currentReachable.has(nodeId)) return;
+
+    const path = currentReachable.get(nodeId);
+    currentReachable = null;
+    MAP.setReachable(null);
+    st.phase = 'moving';
+    showBanner('✈️ しゅっぱーつ！！');
+    updateHUD();
+
+    MAP.startPlaneAnimation(st.currentPlayerIndex, path, () => {
+      const p = ENGINE.getCurrentPlayer();
+      p.nodeId = nodeId;
+      ENGINE.saveAuto();
+      handleArrival(nodeId);
+    });
+  }
+
+  // ================= CONVENIENCE ITEMS (MOMOTETSU-STYLE) =================
+  function openItemModal() {
+    const p = ENGINE.getCurrentPlayer();
+    const st = ENGINE.getState();
+    if (!p || st.phase !== 'ready') return;
+    AUDIO.playClick();
+
+    const ownedItems = Object.entries(p.items).filter(([, c]) => c > 0);
+    if (ownedItems.length === 0) return;
+
+    const html = `
+      <div class="shop-grid">
+        ${ownedItems.map(([itemId, count]) => {
+          const it = IP.ITEMS[itemId];
+          const usableNow = it.kind === 'dice' || it.kind === 'warp' || it.kind === 'roulette';
+          return `
+            <div class="shop-card">
+              <div class="shop-card-top">
+                <div class="shop-icon">${it.icon}</div>
+                <div>
+                  <div style="font-weight:900;font-size:15px;">${it.name} <span style="color:#2563eb;">×${count}</span></div>
+                  <div style="font-size:12px;color:#475569;margin-top:2px;">${it.desc}</div>
+                </div>
+              </div>
+              <button class="btn ${usableNow ? 'btn-primary' : 'btn-secondary'} btn-sm use-item-btn" data-id="${itemId}" ${usableNow ? '' : 'disabled'}>
+                ${usableNow ? 'つかう！' : (it.kind === 'quiz_hint' ? 'クイズ中に使えるよ' : '赤マスで自動発動')}
+              </button>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+
+    openModal({
+      title: `🃏 ${p.name}の便利カード`,
+      bodyHtml: html,
+      footerHtml: `<button id="btn-item-close" class="btn btn-secondary">とじる</button>`,
+      closable: true
+    });
+
+    $('btn-item-close').onclick = () => { AUDIO.playClick(); closeModal(); };
+    document.querySelectorAll('.use-item-btn').forEach(btn => {
+      btn.onclick = () => {
+        const id = btn.dataset.id;
+        const it = IP.ITEMS[id];
+        closeModal();
+        if (it.kind === 'dice') {
+          ENGINE.useItem(p, id);
+          ENGINE.addLog(`🚄 ${p.name}が「${it.name}」をつかった！`);
+          handleRollDice(it.diceCount);
+        } else if (it.kind === 'warp') {
+          openWarpCityModal(p);
+        } else if (it.kind === 'roulette') {
+          ENGINE.useItem(p, id);
+          const node = BOARD.NODES[p.nodeId];
+          runTreasureRouletteModal(p, node ? node.region : 'asia', () => {
+            updateHUD();
+            if (ENGINE.getState().phase === 'finished') showVictoryModal();
+          });
+        }
+      };
+    });
+  }
+
+  function openWarpCityModal(player) {
+    const html = `
+      <p style="font-weight:700;margin-bottom:10px;">✈️ ワープしたい主要都市をえらんでね！</p>
+      <div class="shop-grid">
+        ${BOARD.CITIES.map(c => {
+          const reg = DATA.getRegionInfo(c.region);
+          const isMission = player.mission && player.mission.targetCityId === c.id;
+          return `
+            <button class="btn btn-secondary warp-city-btn" data-cid="${c.id}" style="justify-content:flex-start;border-color:${isMission ? '#ef4444' : reg.color};background:${isMission ? '#fef2f2' : '#fff'};">
+              <span>${reg.icon}</span>
+              <div style="text-align:left;">
+                <div style="font-weight:900;">${c.name} ${isMission ? '📦おつかい!' : ''}</div>
+                <div style="font-size:11px;color:#64748b;">${reg.name}</div>
+              </div>
+            </button>
+          `;
+        }).join('')}
+      </div>
+    `;
+    openModal({
+      title: '🛫 ひこうきワープカード',
+      bodyHtml: html,
+      footerHtml: `<button id="btn-warp-cancel" class="btn btn-secondary">キャンセル</button>`,
+      closable: true
+    });
+    $('btn-warp-cancel').onclick = () => { AUDIO.playClick(); closeModal(); };
+    document.querySelectorAll('.warp-city-btn').forEach(btn => {
+      btn.onclick = () => {
+        const cid = btn.dataset.cid;
+        ENGINE.useItem(player, 'plane_warp');
+        closeModal();
+        AUDIO.playFly();
+        player.nodeId = cid;
+        ENGINE.addLog(`🛫 ${player.name}がひこうきワープで${BOARD.NODES[cid].name}へ移動！`);
+        MAP.focusNode(cid, 0.85);
+        handleArrival(cid);
+      };
+    });
+  }
+
+  // ================= ARRIVAL RESOLUTION =================
+  function handleArrival(nodeId) {
+    const st = ENGINE.getState();
+    const p = ENGINE.getCurrentPlayer();
+    const node = BOARD.NODES[nodeId];
+    st.phase = 'resolving';
+    showBanner('');
+    updateHUD();
+
+    // Step 1: Check if another player is on the EXACT same space -> Trade Event!
+    const othersHere = st.players.filter(o => o.id !== p.id && o.nodeId === nodeId);
+
+    const proceedToSpaceEffect = () => {
+      if (ENGINE.getState().phase === 'finished') {
+        showVictoryModal();
+        return;
+      }
+      if (node.type === 'city') {
+        handleCityArrival(p, node);
+      } else if (node.type === 'blue') {
+        runMoneyRouletteModal(p, 'blue', () => maybeTriggerRandomEvent(p));
+      } else if (node.type === 'yellow') {
+        runTreasureRouletteModal(p, node.region, () => maybeTriggerRandomEvent(p));
+      } else if (node.type === 'red') {
+        handleRedSpace(p, () => maybeTriggerRandomEvent(p));
+      } else {
+        finishTurn();
+      }
+    };
+
+    if (othersHere.length > 0) {
+      openTradeOfferPrompt(p, othersHere, proceedToSpaceEffect);
+    } else {
+      proceedToSpaceEffect();
+    }
+  }
+
+  function finishTurn() {
+    updateHUD();
+    if (ENGINE.getState().phase === 'finished') {
+      showVictoryModal();
+      return;
+    }
+    ENGINE.nextTurn();
+    beginTurn();
+  }
+
+  // ================= FREE TRADE EVENT =================
+  function openTradeOfferPrompt(curPlayer, othersHere, onDone) {
+    AUDIO.playFanfare();
+    const buttons = othersHere.map(o => `
+      <button class="btn btn-gold btn-lg start-trade-btn" data-oid="${o.id}">
+        🤝 ${o.name}と交換する！
+      </button>
+    `).join('');
+
+    openModal({
+      title: '🤝 同じマスでバッタリ！交換イベント！',
+      bodyHtml: `
+        <div style="text-align:center;padding:10px;">
+          <p style="font-size:16px;font-weight:800;margin-bottom:14px;">
+            ${curPlayer.name}と同じマスに ${othersHere.map(o => `「${o.name}」`).join('・')} がいるよ！<br>
+            国カードやお金を自由に交換できるよ（1枚と3枚、カードとお金もOK！）
+          </p>
+          <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;">${buttons}</div>
+        </div>
+      `,
+      footerHtml: `<button id="btn-trade-skip" class="btn btn-secondary">今回は交換しない</button>`
+    });
+
+    $('btn-trade-skip').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+    document.querySelectorAll('.start-trade-btn').forEach(btn => {
+      btn.onclick = () => {
+        const partner = ENGINE.getState().players.find(x => x.id === btn.dataset.oid);
+        openFreeTradeModal(curPlayer, partner, onDone);
+      };
+    });
+  }
+
+  function openFreeTradeModal(pA, pB, onDone) {
+    const offerA = { cards: {}, money: 0 };
+    const offerB = { cards: {}, money: 0 };
+
+    function renderTradeUI() {
+      const renderCol = (player, partner, offer, side) => {
+        const ownedIds = Object.keys(player.cards).filter(id => player.cards[id] > 0);
+        // Sort: cards partner does NOT own first!
+        ownedIds.sort((a, b) => {
+          const aNew = !partner.cards[a] ? 0 : 1;
+          const bNew = !partner.cards[b] ? 0 : 1;
+          return aNew - bNew;
+        });
+
+        return `
+          <div class="trade-col">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+              <img src="${BALL.getBallDataURL(player.avatarId, 64)}" style="width:36px;height:36px;" />
+              <div>
+                <div style="font-weight:900;font-size:15px;">${player.name} が出すもの</div>
+                <div style="font-size:12px;color:#64748b;">所持金: ${player.money.toLocaleString()}G</div>
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;">
+              <span style="font-size:13px;font-weight:800;">💰お金:</span>
+              <input type="number" min="0" max="${player.money}" step="500" value="${offer.money}" class="trade-money-input" data-side="${side}" />
+              <span style="font-size:12px;font-weight:800;">G</span>
+            </div>
+            <div class="trade-card-list">
+              ${ownedIds.length === 0 ? '<div style="font-size:12px;color:#94a3b8;padding:10px;">カードがありません</div>' : ownedIds.map(cid => {
+                const c = DATA.getCountry(cid);
+                const have = player.cards[cid];
+                const sel = offer.cards[cid] || 0;
+                const isPartnerNew = !partner.cards[cid];
+                return `
+                  <div class="trade-card-row" style="${sel > 0 ? 'border-color:#2563eb;background:#eff6ff;' : ''}">
+                    <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                      <img src="${BALL.getBallDataURL(cid, 48)}" />
+                      <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                        ${c.name} <span style="color:#64748b;">(持:${have})</span>
+                        ${isPartnerNew ? '<span style="color:#ef4444;font-size:10px;">相手未所持!</span>' : ''}
+                      </div>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:4px;">
+                      <button class="btn btn-secondary btn-sm t-dec" data-side="${side}" data-cid="${cid}" style="padding:2px 8px;">-</button>
+                      <span style="min-width:18px;text-align:center;">${sel}</span>
+                      <button class="btn btn-primary btn-sm t-inc" data-side="${side}" data-cid="${cid}" style="padding:2px 8px;">+</button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        `;
+      };
+
+      openModal({
+        title: `🤝 自由トレード交渉：${pA.name} ⇄ ${pB.name}`,
+        bodyHtml: `
+          <div class="trade-cols">
+            ${renderCol(pA, pB, offerA, 'A')}
+            ${renderCol(pB, pA, offerB, 'B')}
+          </div>
+        `,
+        footerHtml: `
+          <button id="btn-trade-cancel" class="btn btn-secondary">やめる</button>
+          <button id="btn-trade-confirm" class="btn btn-green btn-lg">🤝 この条件で交換する！</button>
+        `
+      });
+
+      document.querySelectorAll('.trade-money-input').forEach(inp => {
+        inp.oninput = () => {
+          const v = Math.max(0, Number(inp.value) || 0);
+          if (inp.dataset.side === 'A') offerA.money = Math.min(pA.money, v);
+          else offerB.money = Math.min(pB.money, v);
+        };
+      });
+      document.querySelectorAll('.t-inc').forEach(btn => {
+        btn.onclick = () => {
+          AUDIO.playClick();
+          const side = btn.dataset.side;
+          const cid = btn.dataset.cid;
+          const pl = side === 'A' ? pA : pB;
+          const of = side === 'A' ? offerA : offerB;
+          if ((of.cards[cid] || 0) < (pl.cards[cid] || 0)) {
+            of.cards[cid] = (of.cards[cid] || 0) + 1;
+            renderTradeUI();
+          }
+        };
+      });
+      document.querySelectorAll('.t-dec').forEach(btn => {
+        btn.onclick = () => {
+          AUDIO.playClick();
+          const side = btn.dataset.side;
+          const cid = btn.dataset.cid;
+          const of = side === 'A' ? offerA : offerB;
+          if ((of.cards[cid] || 0) > 0) {
+            of.cards[cid]--;
+            if (of.cards[cid] <= 0) delete of.cards[cid];
+            renderTradeUI();
+          }
+        };
+      });
+
+      $('btn-trade-cancel').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+      $('btn-trade-confirm').onclick = () => {
+        const res = ENGINE.executeTrade(pA, pB, offerA, offerB);
+        if (!res.ok) return;
+        AUDIO.playFanfare();
+        updateHUD();
+        const extra = [...res.bonusesA, ...res.bonusesB].join('<br>');
+        openModal({
+          title: '🤝 交換せいりつ！！',
+          bodyHtml: `
+            <div style="text-align:center;padding:14px;">
+              <div style="font-size:44px;">✨🤝✨</div>
+              <p style="font-size:17px;font-weight:900;margin-top:8px;">${pA.name} と ${pB.name} の交換が成立したよ！</p>
+              ${extra ? `<div style="margin-top:10px;color:#b45309;font-weight:900;">${extra}</div>` : ''}
+            </div>
+          `,
+          footerHtml: `<button id="btn-trade-done" class="btn btn-primary btn-lg">つぎへ</button>`
+        });
+        $('btn-trade-done').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+      };
+    }
+
+    renderTradeUI();
+  }
+
+  // ================= DOKAPON-STYLE TREASURE ROULETTE (YELLOW SPACE) =================
+  function runTreasureRouletteModal(player, region, onDone) {
+    const slots = ENGINE.buildTreasureRouletteSlots(region);
+    const winIdx = Math.floor(Math.random() * slots.length); // 100% luck, no timing skill!
+
+    const gridHtml = slots.map((s, i) => {
+      if (s.kind === 'country') {
+        const rInfo = DATA.getRarityInfo(s.rarity);
+        return `
+          <div class="roulette-slot" id="rslot-${i}">
+            <img src="${BALL.getBallDataURL(s.countryId, 80)}" alt="${s.name}" />
+            <div class="slot-name">${s.name}</div>
+            <div class="slot-rarity" style="color:${rInfo.color};">${rInfo.stars}</div>
+          </div>
+        `;
+      } else {
+        return `
+          <div class="roulette-slot" id="rslot-${i}">
+            <div class="slot-emoji">${s.icon}</div>
+            <div class="slot-name">${s.name}</div>
+            <div class="slot-rarity" style="color:${s.color};">便利カード</div>
+          </div>
+        `;
+      }
+    }).join('');
+
+    openModal({
+      title: `🎁 宝箱カードルーレット！（${DATA.getRegionInfo(region).name}エリア）`,
+      bodyHtml: `
+        <p style="text-align:center;font-weight:800;color:#475569;">どれが当たるか完全運まかせ！ドキドキのルーレットスタート！</p>
+        <div class="roulette-grid">${gridHtml}</div>
+        <div id="roulette-result-area"></div>
+      `,
+      footerHtml: `<button id="btn-roulette-ok" class="btn btn-primary btn-lg hidden">やったね！つぎへ</button>`
+    });
+
+    // Animate roulette spin -> decelerate -> stop at winIdx
+    let step = 0;
+    const totalSteps = 24 + winIdx;
+    function tick() {
+      const idx = step % slots.length;
+      for (let i = 0; i < slots.length; i++) {
+        const el = $(`rslot-${i}`);
+        if (el) el.classList.toggle('active', i === idx);
+      }
+      AUDIO.playTick();
+
+      if (step >= totalSteps) {
+        const winEl = $(`rslot-${winIdx}`);
+        if (winEl) { winEl.classList.remove('active'); winEl.classList.add('winner'); }
+        AUDIO.playFanfare();
+        const prize = slots[winIdx];
+        if (prize.kind === 'country') {
+          const res = ENGINE.giveCountryCard(player, prize.countryId);
+          ENGINE.addLog(`🎁 ${player.name}が宝箱ルーレットで「${prize.name}」をGET！`);
+          $('roulette-result-area').innerHTML = `
+            <div style="margin-top:12px;">
+              ${res.isNew ? '<div style="text-align:center;color:#16a34a;font-weight:900;font-size:17px;margin-bottom:8px;">✨ NEW! 図鑑に新しく登録されたよ！</div>' : '<div style="text-align:center;color:#2563eb;font-weight:900;margin-bottom:8px;">すでに持っているカード！（交換やお店で売れるよ）</div>'}
+              ${renderCountryDetailCardHtml(prize.countryId)}
+              ${res.bonuses.length ? `<div style="margin-top:10px;text-align:center;color:#b45309;font-weight:900;">${res.bonuses.join('<br>')}</div>` : ''}
+            </div>
+          `;
+        } else {
+          ENGINE.giveItem(player, prize.itemId, 1);
+          ENGINE.addLog(`🎁 ${player.name}が宝箱ルーレットで「${prize.name}」をGET！`);
+          $('roulette-result-area').innerHTML = `
+            <div style="text-align:center;margin-top:12px;padding:12px;background:#eff6ff;border-radius:14px;font-weight:900;color:#1d4ed8;">
+              ${prize.icon} 便利カード「${prize.name}」を手に入れたよ！
+            </div>
+          `;
+        }
+        updateHUD();
+        const okBtn = $('btn-roulette-ok');
+        okBtn.classList.remove('hidden');
+        okBtn.onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+        return;
+      }
+
+      step++;
+      const remain = totalSteps - step;
+      const delay = remain > 10 ? 70 : (remain > 4 ? 130 : 230);
+      setTimeout(tick, delay);
+    }
+    setTimeout(tick, 180);
+  }
+
+  // ================= BLUE / RED MONEY ROULETTE =================
+  function handleRedSpace(player, onDone) {
+    // Auto-shield with Lucky Charm!
+    if ((player.items.lucky_charm || 0) > 0) {
+      ENGINE.useItem(player, 'lucky_charm');
+      AUDIO.playCorrect();
+      ENGINE.addLog(`🍀 ${player.name}のおまもりカードが発動！赤マスを防いだ！`);
+      openModal({
+        title: '🍀 おまもりカード発動！',
+        bodyHtml: `<div style="text-align:center;padding:16px;font-size:17px;font-weight:900;color:#15803d;">赤マスの出費をおまもりカードがピタッと防いでくれたよ！お金は減らないよ！</div>`,
+        footerHtml: `<button id="btn-shield-ok" class="btn btn-green btn-lg">ラッキー！つぎへ</button>`
+      });
+      $('btn-shield-ok').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+      return;
+    }
+    runMoneyRouletteModal(player, 'red', onDone);
+  }
+
+  function runMoneyRouletteModal(player, mode, onDone) {
+    const isBlue = mode === 'blue';
+    const amounts = isBlue
+      ? [800, 1200, 1800, 2500, 3500, 5000]
+      : [500, 800, 1200, 1600, 2000, 2800];
+    const winIdx = Math.floor(Math.random() * amounts.length);
+
+    openModal({
+      title: isBlue ? '💙 青マス！コインルーレット！' : '❤️ 赤マス…出費ルーレット…',
+      bodyHtml: `
+        <div class="money-roulette-grid">
+          ${amounts.map((a, i) => `
+            <div class="money-slot" id="mslot-${i}" style="color:${isBlue ? '#1d4ed8' : '#dc2626'};">
+              ${isBlue ? '+' : '-'}${a.toLocaleString()}G
+            </div>
+          `).join('')}
+        </div>
+        <div id="money-result-msg" style="text-align:center;font-weight:900;font-size:17px;min-height:28px;"></div>
+      `,
+      footerHtml: `<button id="btn-money-ok" class="btn btn-primary btn-lg hidden">つぎへ</button>`
+    });
+
+    let step = 0;
+    const totalSteps = 18 + winIdx;
+    function tick() {
+      const idx = step % amounts.length;
+      for (let i = 0; i < amounts.length; i++) {
+        const el = $(`mslot-${i}`);
+        if (el) el.classList.toggle('active', i === idx);
+      }
+      AUDIO.playTick();
+
+      if (step >= totalSteps) {
+        const el = $(`mslot-${winIdx}`);
+        if (el) { el.classList.remove('active'); el.classList.add('winner'); }
+        let amt = amounts[winIdx];
+        if (isBlue) {
+          player.money += amt;
+          AUDIO.playCoin();
+          $('money-result-msg').innerHTML = `<span style="color:#16a34a;">🎉 ${amt.toLocaleString()}G をゲットしたよ！</span>`;
+          ENGINE.addLog(`💙 ${player.name}が青マスで +${amt.toLocaleString()}G！`);
+        } else {
+          let capyNote = '';
+          if (player.pets.includes('capybara')) {
+            amt = Math.round((amt * 0.7) / 100) * 100;
+            capyNote = '<br><span style="font-size:13px;color:#b45309;">🦫 カピバラのおまもりで出費が30%へったよ！</span>';
+          }
+          player.money = Math.max(0, player.money - amt);
+          AUDIO.playLose();
+          $('money-result-msg').innerHTML = `<span style="color:#dc2626;">💦 ${amt.toLocaleString()}G 使ってしまった…</span>${capyNote}`;
+          ENGINE.addLog(`❤️ ${player.name}が赤マスで -${amt.toLocaleString()}G`);
+        }
+        updateHUD();
+        const ok = $('btn-money-ok');
+        ok.classList.remove('hidden');
+        ok.onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+        return;
+      }
+      step++;
+      const rem = totalSteps - step;
+      setTimeout(tick, rem > 8 ? 65 : (rem > 3 ? 130 : 220));
+    }
+    setTimeout(tick, 160);
+  }
+
+  // ================= RANDOM EVENTS (QUIZ / PET EGG / FESTIVAL) =================
+  function maybeTriggerRandomEvent(player) {
+    if (ENGINE.getState().phase === 'finished') {
+      showVictoryModal();
+      return;
+    }
+    const ev = ENGINE.rollRandomEvent(player);
+    if (!ev) {
+      finishTurn();
+      return;
+    }
+
+    if (ev.kind === 'quiz') {
+      openQuizDifficultyModal(player, finishTurn);
+    } else if (ev.kind === 'egg') {
+      AUDIO.playHatch();
+      openModal({
+        title: ev.title,
+        bodyHtml: `
+          <div style="text-align:center;padding:14px;">
+            <img src="${PETR.getPetDataURL('egg', 120)}" style="width:110px;height:110px;" />
+            <p style="font-size:16px;font-weight:800;margin-top:10px;">${ev.text}</p>
+          </div>
+        `,
+        footerHtml: `<button id="btn-egg-ok" class="btn btn-gold btn-lg">わくわく！大事に運ぶよ！</button>`
+      });
+      $('btn-egg-ok').onclick = () => { AUDIO.playClick(); closeModal(); finishTurn(); };
+    } else {
+      AUDIO.playFanfare();
+      openModal({
+        title: ev.title,
+        bodyHtml: `
+          <div style="text-align:center;padding:16px;">
+            <p style="font-size:17px;font-weight:900;">${ev.text}</p>
+            ${ev.money ? `<div style="margin-top:10px;font-size:22px;font-weight:900;color:#d97706;">＋${ev.money.toLocaleString()} G！</div>` : ''}
+            ${ev.item ? `<div style="margin-top:10px;font-size:18px;font-weight:900;color:#2563eb;">${IP.ITEMS[ev.item].icon} ${IP.ITEMS[ev.item].name} をGET！</div>` : ''}
+          </div>
+        `,
+        footerHtml: `<button id="btn-fest-ok" class="btn btn-primary btn-lg">やったー！</button>`
+      });
+      $('btn-fest-ok').onclick = () => { AUDIO.playClick(); closeModal(); finishTurn(); };
+    }
+  }
+
+  function openQuizDifficultyModal(player, onDone) {
+    AUDIO.playFanfare();
+    openModal({
+      title: '❓ 世界の国クイズイベント発生！',
+      bodyHtml: `
+        <div style="text-align:center;padding:8px;">
+          <p style="font-size:16px;font-weight:800;margin-bottom:14px;">クイズに正解すると賞金コインがもらえるよ！むずかしさをえらんでね！</p>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;">
+            <button class="btn btn-green btn-lg q-diff" data-diff="easy">🌟 かんたん<br><small>国旗クイズ (1,500G)</small></button>
+            <button class="btn btn-primary btn-lg q-diff" data-diff="normal">🔥 ふつう<br><small>名物・観光・大陸 (3,000G)</small></button>
+            <button class="btn btn-purple btn-lg q-diff" data-diff="hard">👑 むずかしい<br><small>首都クイズ (5,000G)</small></button>
+          </div>
+        </div>
+      `
+    });
+    document.querySelectorAll('.q-diff').forEach(btn => {
+      btn.onclick = () => {
+        AUDIO.playClick();
+        const quiz = ENGINE.generateQuiz(btn.dataset.diff);
+        openQuizQuestionModal(player, quiz, onDone);
+      };
+    });
+  }
+
+  function openQuizQuestionModal(player, quiz, onDone) {
+    const hasHint = (player.items.hint_glasses || 0) > 0;
+    const flagHtml = quiz.showFlagCountryId
+      ? `<div style="text-align:center;margin-bottom:10px;"><img src="${BALL.getBallDataURL(quiz.showFlagCountryId, 128)}" style="width:116px;height:116px;" /></div>`
+      : '';
+
+    openModal({
+      title: `❓ 世界の国クイズ（賞金 ${quiz.reward.toLocaleString()}G）`,
+      bodyHtml: `
+        ${flagHtml}
+        <div style="text-align:center;font-size:18px;font-weight:900;margin-bottom:8px;">${quiz.question}</div>
+        ${hasHint ? `<div style="text-align:center;margin-bottom:8px;"><button id="btn-use-hint" class="btn btn-green btn-sm">👓 ヒントめがねをつかう（2択にする！残:${player.items.hint_glasses}）</button></div>` : ''}
+        <div class="quiz-options">
+          ${quiz.options.map((opt, idx) => `<button class="quiz-opt-btn" data-idx="${idx}">${opt.label}</button>`).join('')}
+        </div>
+        <div id="quiz-feedback" style="margin-top:14px;"></div>
+      `,
+      footerHtml: `<button id="btn-quiz-next" class="btn btn-primary btn-lg hidden">つぎへ</button>`
+    });
+
+    const hintBtn = $('btn-use-hint');
+    if (hintBtn) {
+      hintBtn.onclick = () => {
+        if (quiz.hintUsed) return;
+        ENGINE.useItem(player, 'hint_glasses');
+        quiz.hintUsed = true;
+        AUDIO.playCorrect();
+        hintBtn.disabled = true;
+        hintBtn.textContent = '👓 2択にしたよ！';
+        // Eliminate 2 wrong options
+        const wrongIndices = quiz.options.map((o, i) => o.correct ? -1 : i).filter(i => i >= 0);
+        wrongIndices.sort(() => Math.random() - 0.5).slice(0, 2).forEach(wi => {
+          const b = document.querySelector(`.quiz-opt-btn[data-idx="${wi}"]`);
+          if (b) b.classList.add('eliminated');
+        });
+        updateHUD();
+      };
+    }
+
+    let answered = false;
+    document.querySelectorAll('.quiz-opt-btn').forEach(btn => {
+      btn.onclick = () => {
+        if (answered) return;
+        answered = true;
+        const idx = Number(btn.dataset.idx);
+        const picked = quiz.options[idx];
+        player.stats.quizTotal++;
+
+        document.querySelectorAll('.quiz-opt-btn').forEach((b, i) => {
+          b.disabled = true;
+          if (quiz.options[i].correct) b.classList.add('correct');
+          else if (i === idx) b.classList.add('wrong');
+        });
+        if (hintBtn) hintBtn.disabled = true;
+
+        if (picked.correct) {
+          player.stats.quizCorrect++;
+          player.money += quiz.reward;
+          AUDIO.playCorrect();
+          ENGINE.addLog(`⭕ ${player.name}がクイズ正解！+${quiz.reward.toLocaleString()}G！`);
+          $('quiz-feedback').innerHTML = `
+            <div style="text-align:center;color:#15803d;font-size:18px;font-weight:900;margin-bottom:8px;">
+              ⭕ 大正解！！賞金 ${quiz.reward.toLocaleString()}G ゲット！！
+            </div>
+            <div class="trivia-box">💡 ${quiz.target.name}（首都：${quiz.target.capital}）… ${quiz.target.trivia}</div>
+          `;
+        } else {
+          AUDIO.playWrong();
+          $('quiz-feedback').innerHTML = `
+            <div style="text-align:center;color:#dc2626;font-size:17px;font-weight:900;margin-bottom:8px;">
+              ❌ おしい！正解は「${quiz.options.find(o => o.correct).label}」だったよ！
+            </div>
+            <div class="trivia-box">💡 ${quiz.target.name}（首都：${quiz.target.capital}）… ${quiz.target.trivia}</div>
+          `;
+        }
+
+        updateHUD();
+        const nextBtn = $('btn-quiz-next');
+        nextBtn.classList.remove('hidden');
+        nextBtn.onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+      };
+    });
+  }
+
+  // ================= CITY HUB (SHOP / ITEMS / LOTTERY / SOUVENIR & SELL) =================
+  function handleCityArrival(player, cityNode) {
+    // 1. Check Delivery Mission completion!
+    if (player.mission && player.mission.targetCityId === cityNode.id) {
+      const reward = player.mission.reward;
+      const itemName = player.mission.itemName;
+      player.money += reward;
+      player.stats.missionsDone++;
+      player.mission = ENGINE.generateMission(cityNode.id);
+      AUDIO.playFanfare();
+      ENGINE.addLog(`📦 ${player.name}が${cityNode.name}へおつかい達成！+${reward.toLocaleString()}G！`);
+      updateHUD();
+
+      openModal({
+        title: `📦 おつかいミッション達成！！`,
+        bodyHtml: `
+          <div style="text-align:center;padding:14px;">
+            <div style="font-size:48px;">🎊📦✈️</div>
+            <p style="font-size:18px;font-weight:900;margin-top:8px;">
+              ${cityNode.name}に「${itemName}」を届けたよ！
+            </p>
+            <div style="font-size:24px;font-weight:900;color:#d97706;margin:10px 0;">
+              賞金 ＋${reward.toLocaleString()} G！！
+            </div>
+            <div style="background:#eff6ff;padding:10px;border-radius:12px;font-size:14px;font-weight:800;color:#1d4ed8;">
+              次のおつかい：${player.mission.targetCityName}へ「${player.mission.itemName}」を届けよう（${player.mission.reward.toLocaleString()}G）
+            </div>
+          </div>
+        `,
+        footerHtml: `<button id="btn-mission-ok" class="btn btn-primary btn-lg">町でショッピングする！</button>`
+      });
+      $('btn-mission-ok').onclick = () => {
+        AUDIO.playClick();
+        closeModal();
+        openCityHubModal(player, cityNode);
+      };
+      return;
+    }
+
+    openCityHubModal(player, cityNode);
+  }
+
+  function openCityHubModal(player, cityNode) {
+    const shop = ENGINE.generateCityShop(cityNode, player);
+    let activeTab = 'cards'; // cards | items | lottery | trade
+    let lotteryBusy = false;
+
+    function renderCity() {
+      const regInfo = DATA.getRegionInfo(cityNode.region);
+      let contentHtml = '';
+
+      if (activeTab === 'cards') {
+        const ownedSet = new Set(Object.keys(player.cards).filter(id => player.cards[id] > 0));
+        const unownedInRegion = (DATA.BY_REGION[cityNode.region] || []).filter(c => !ownedSet.has(c.id));
+
+        contentHtml = `
+          <div style="background:#eff6ff;border:2px solid #93c5fd;border-radius:14px;padding:12px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:900;color:#1d4ed8;">✨ ${regInfo.name} 未所持確定パック</div>
+              <div style="font-size:12px;color:#475569;">${regInfo.name}のまだ持っていない国カードが1枚かならず出る！（残り未所持: ${unownedInRegion.length}カ国）</div>
+            </div>
+            <button id="btn-buy-unowned-pack" class="btn btn-primary" ${unownedInRegion.length === 0 || player.money < shop.unownedPackPrice ? 'disabled' : ''}>
+              ${unownedInRegion.length === 0 ? 'エリア制覇済！' : `${shop.unownedPackPrice.toLocaleString()}G で買う`}
+            </button>
+          </div>
+
+          <div class="shop-grid">
+            ${shop.featured.map(c => renderShopCountryCard(c, player)).join('')}
+            ${shop.showcase ? renderShopCountryCard(shop.showcase, player, true) : ''}
+          </div>
+        `;
+      } else if (activeTab === 'items') {
+        contentHtml = `
+          <div class="shop-grid">
+            ${IP.ITEM_LIST.map(it => `
+              <div class="shop-card">
+                <div class="shop-card-top">
+                  <div class="shop-icon">${it.icon}</div>
+                  <div>
+                    <div style="font-weight:900;">${it.name}</div>
+                    <div style="font-size:11px;color:#64748b;">所持: ${player.items[it.id] || 0}個</div>
+                  </div>
+                </div>
+                <div style="font-size:12px;color:#475569;">${it.desc}</div>
+                <button class="btn btn-gold btn-sm buy-item-btn" data-id="${it.id}" ${player.money < it.price ? 'disabled' : ''}>
+                  ${it.price.toLocaleString()}G で買う
+                </button>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      } else if (activeTab === 'lottery') {
+        const left = ENGINE.getState().lotteryLeftThisTurn;
+        contentHtml = `
+          <div class="lottery-box">
+            <div style="font-size:20px;font-weight:900;color:#b45309;">🎟️ ワールドジャンボ宝くじ</div>
+            <div style="font-size:13px;font-weight:700;color:#78350f;margin-top:4px;">1回 ${IP.LOTTERY_PRICE.toLocaleString()}G（このターンあと ${left}回 ひけるよ！）</div>
+            <div class="lottery-drum" id="lottery-drum">🎰 運だめしに挑戦！</div>
+            <button id="btn-draw-lottery" class="btn btn-gold btn-lg" ${left <= 0 || player.money < IP.LOTTERY_PRICE ? 'disabled' : ''}>
+              🎟️ 宝くじをひく！（${IP.LOTTERY_PRICE.toLocaleString()}G）
+            </button>
+            <div class="lottery-table">
+              ${IP.LOTTERY_PRIZES.filter(p => p.prize > 0).map(p => `
+                <div class="lottery-tier" style="color:${p.color};">${p.rank}：${p.prize.toLocaleString()}G</div>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      } else if (activeTab === 'trade') {
+        const dupes = Object.entries(player.cards).filter(([, cnt]) => cnt >= 2);
+        contentHtml = `
+          <div style="margin-bottom:14px;">
+            <h3 style="font-size:15px;margin-bottom:8px;">🎁 ご当地おみやげ貿易（遠くの町で売ると高値！）</h3>
+            <div style="background:#f8fafc;border:2px solid #e2e8f0;border-radius:12px;padding:10px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+              <div>
+                <strong>${cityNode.souvenir.icon} ${cityNode.name}名物「${cityNode.souvenir.name}」</strong>
+                <div style="font-size:12px;color:#64748b;">おみやげ枠：${player.souvenirs.length} / 5個</div>
+              </div>
+              <button id="btn-buy-souvenir" class="btn btn-primary btn-sm" ${player.souvenirs.length >= 5 || player.money < cityNode.souvenir.price ? 'disabled' : ''}>
+                ${cityNode.souvenir.price.toLocaleString()}G で仕入れる
+              </button>
+            </div>
+            ${player.souvenirs.length > 0 ? `
+              <div class="shop-grid">
+                ${player.souvenirs.map((s, i) => {
+                  const sellP = BOARD.getSouvenirSellPrice(s.originCityId, cityNode.id);
+                  const profit = sellP - s.buyPrice;
+                  return `
+                    <div class="shop-card">
+                      <div style="font-weight:900;">${s.icon} ${s.name}</div>
+                      <div style="font-size:12px;color:#64748b;">買値: ${s.buyPrice.toLocaleString()}G</div>
+                      <div style="font-size:13px;font-weight:900;color:${profit >= 0 ? '#16a34a' : '#dc2626'};">
+                        この町での売値: ${sellP.toLocaleString()}G (${profit >= 0 ? '+' : ''}${profit.toLocaleString()}G)
+                      </div>
+                      <button class="btn btn-green btn-sm sell-souvenir-btn" data-idx="${i}">売る！</button>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            ` : '<div style="font-size:12px;color:#94a3b8;">まだおみやげを持っていないよ。仕入れて遠くの大陸で売ろう！</div>'}
+          </div>
+
+          <div>
+            <h3 style="font-size:15px;margin-bottom:8px;">♻️ かぶり国カード買い取り（2枚以上あるカード）</h3>
+            ${dupes.length === 0 ? '<div style="font-size:12px;color:#94a3b8;">ダブっている国カードはありません。</div>' : `
+              <div class="shop-grid">
+                ${dupes.map(([cid, cnt]) => {
+                  const c = DATA.getCountry(cid);
+                  const rInfo = DATA.getRarityInfo(c.rarity);
+                  return `
+                    <div class="shop-card">
+                      <div class="shop-card-top">
+                        <img src="${BALL.getBallDataURL(cid, 64)}" />
+                        <div>
+                          <div style="font-weight:900;">${c.name}</div>
+                          <div style="font-size:12px;color:#64748b;">所持 ${cnt}枚（余り ${cnt - 1}枚）</div>
+                        </div>
+                      </div>
+                      <button class="btn btn-gold btn-sm sell-dupe-btn" data-cid="${cid}">1枚売る（+${rInfo.sell.toLocaleString()}G）</button>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            `}
+          </div>
+        `;
+      }
+
+      openModal({
+        title: `🏙️ ${cityNode.name}（${regInfo.name}）— 所持金 ${player.money.toLocaleString()}G`,
+        bodyHtml: `
+          <div class="tabs">
+            <button class="tab-btn ${activeTab === 'cards' ? 'active' : ''}" data-tab="cards">🃏 国カード売り場</button>
+            <button class="tab-btn ${activeTab === 'items' ? 'active' : ''}" data-tab="items">🚄 便利カード</button>
+            <button class="tab-btn ${activeTab === 'lottery' ? 'active' : ''}" data-tab="lottery">🎟️ ワールド宝くじ</button>
+            <button class="tab-btn ${activeTab === 'trade' ? 'active' : ''}" data-tab="trade">🎁 おみやげ＆売却</button>
+          </div>
+          ${contentHtml}
+        `,
+        footerHtml: `<button id="btn-city-leave" class="btn btn-primary btn-lg">✈️ 町を出る（ターン終了）</button>`
+      });
+
+      document.querySelectorAll('.tab-btn').forEach(b => {
+        b.onclick = () => {
+          if (lotteryBusy) return;
+          AUDIO.playClick();
+          activeTab = b.dataset.tab;
+          renderCity();
+        };
+      });
+
+      $('btn-city-leave').onclick = () => {
+        if (lotteryBusy) return;
+        AUDIO.playClick();
+        closeModal();
+        finishTurn();
+      };
+
+      // Wire Card Purchases
+      const packBtn = $('btn-buy-unowned-pack');
+      if (packBtn) {
+        packBtn.onclick = () => {
+          const ownedSet = new Set(Object.keys(player.cards).filter(id => player.cards[id] > 0));
+          const pool = (DATA.BY_REGION[cityNode.region] || []).filter(c => !ownedSet.has(c.id));
+          if (pool.length === 0 || player.money < shop.unownedPackPrice) return;
+          player.money -= shop.unownedPackPrice;
+          const picked = DATA.pickWeightedCountry(pool);
+          const res = ENGINE.giveCountryCard(player, picked.id);
+          AUDIO.playFanfare();
+          ENGINE.addLog(`✨ ${player.name}が未所持確定パックで「${picked.name}」をGET！`);
+          updateHUD();
+          if (res.won) { closeModal(); showVictoryModal(); return; }
+          showQuickCardPopup(picked.id, res.bonuses, () => renderCity());
+        };
+      }
+
+      document.querySelectorAll('.buy-country-btn').forEach(btn => {
+        btn.onclick = () => {
+          const cid = btn.dataset.cid;
+          const c = DATA.getCountry(cid);
+          const price = DATA.getRarityInfo(c.rarity).price;
+          if (player.money < price) return;
+          player.money -= price;
+          const res = ENGINE.giveCountryCard(player, cid);
+          AUDIO.playCoin();
+          ENGINE.addLog(`🛍️ ${player.name}が${cityNode.name}で「${c.name}」を購入！`);
+          updateHUD();
+          if (res.won) { closeModal(); showVictoryModal(); return; }
+          showQuickCardPopup(cid, res.bonuses, () => renderCity());
+        };
+      });
+
+      // Wire Item Purchases
+      document.querySelectorAll('.buy-item-btn').forEach(btn => {
+        btn.onclick = () => {
+          const it = IP.ITEMS[btn.dataset.id];
+          if (!it || player.money < it.price) return;
+          player.money -= it.price;
+          ENGINE.giveItem(player, it.id, 1);
+          AUDIO.playCoin();
+          ENGINE.addLog(`🚄 ${player.name}が「${it.name}」を購入！`);
+          updateHUD();
+          renderCity();
+        };
+      });
+
+      // Wire Lottery
+      const lotBtn = $('btn-draw-lottery');
+      if (lotBtn) {
+        lotBtn.onclick = () => {
+          const st = ENGINE.getState();
+          if (lotteryBusy || st.lotteryLeftThisTurn <= 0 || player.money < IP.LOTTERY_PRICE) return;
+          lotteryBusy = true;
+          player.money -= IP.LOTTERY_PRICE;
+          st.lotteryLeftThisTurn--;
+          lotBtn.disabled = true;
+          updateHUD();
+
+          const drum = $('lottery-drum');
+          const labels = ['1等 100,000G!', '2等 30,000G!', '3等 10,000G!', '4等 3,500G', '5等 1,200G', 'はずれ…'];
+          let t = 0;
+          const iv = setInterval(() => {
+            drum.textContent = `🎰 ${labels[t % labels.length]}`;
+            AUDIO.playTick();
+            t++;
+            if (t >= 16) {
+              clearInterval(iv);
+              const result = IP.drawLottery();
+              if (result.prize > 0) {
+                player.money += result.prize;
+                player.stats.lotteryWins++;
+                AUDIO.playFanfare();
+                ENGINE.addLog(`🎟️ ${player.name}が宝くじで${result.rank}(${result.prize.toLocaleString()}G)当選！`);
+              } else {
+                AUDIO.playLose();
+              }
+              drum.innerHTML = `<span style="color:${result.color};font-size:22px;">${result.msg}</span>`;
+              lotteryBusy = false;
+              updateHUD();
+              setTimeout(() => renderCity(), 1400);
+            }
+          }, 80);
+        };
+      }
+
+      // Wire Souvenirs & Dupe selling
+      const buySouv = $('btn-buy-souvenir');
+      if (buySouv) {
+        buySouv.onclick = () => {
+          if (player.souvenirs.length >= 5 || player.money < cityNode.souvenir.price) return;
+          player.money -= cityNode.souvenir.price;
+          player.souvenirs.push({
+            originCityId: cityNode.id,
+            name: cityNode.souvenir.name,
+            icon: cityNode.souvenir.icon,
+            buyPrice: cityNode.souvenir.price
+          });
+          AUDIO.playCoin();
+          updateHUD();
+          renderCity();
+        };
+      }
+      document.querySelectorAll('.sell-souvenir-btn').forEach(btn => {
+        btn.onclick = () => {
+          const idx = Number(btn.dataset.idx);
+          const s = player.souvenirs[idx];
+          if (!s) return;
+          const sellP = BOARD.getSouvenirSellPrice(s.originCityId, cityNode.id);
+          player.souvenirs.splice(idx, 1);
+          player.money += sellP;
+          AUDIO.playCoin();
+          ENGINE.addLog(`🎁 ${player.name}がおみやげ「${s.name}」を${sellP.toLocaleString()}Gで売却！`);
+          updateHUD();
+          renderCity();
+        };
+      });
+      document.querySelectorAll('.sell-dupe-btn').forEach(btn => {
+        btn.onclick = () => {
+          const cid = btn.dataset.cid;
+          if ((player.cards[cid] || 0) < 2) return;
+          const c = DATA.getCountry(cid);
+          const sellP = DATA.getRarityInfo(c.rarity).sell;
+          player.cards[cid]--;
+          player.money += sellP;
+          AUDIO.playCoin();
+          updateHUD();
+          renderCity();
+        };
+      });
+    }
+
+    renderCity();
+  }
+
+  function renderShopCountryCard(c, player, isShowcase = false) {
+    const rInfo = DATA.getRarityInfo(c.rarity);
+    const owned = player.cards[c.id] || 0;
+    return `
+      <div class="shop-card ${c.rarity === 'legend' || isShowcase ? 'legend-card' : ''}">
+        <div class="shop-card-top">
+          <img src="${BALL.getBallDataURL(c.id, 80)}" alt="${c.name}" />
+          <div>
+            <div style="font-weight:900;font-size:15px;">${c.name}</div>
+            <div style="font-size:11px;font-weight:900;color:${rInfo.color};">${rInfo.label}</div>
+            <div style="font-size:11px;color:${owned > 0 ? '#64748b' : '#ef4444'};font-weight:800;">
+              ${owned > 0 ? `所持済 (${owned}枚)` : '✨ 未所持！'}
+            </div>
+          </div>
+        </div>
+        <button class="btn ${c.rarity === 'legend' ? 'btn-gold' : 'btn-primary'} btn-sm buy-country-btn" data-cid="${c.id}" ${player.money < rInfo.price ? 'disabled' : ''}>
+          ${rInfo.price.toLocaleString()}G で買う
+        </button>
+      </div>
+    `;
+  }
+
+  function showQuickCardPopup(countryId, bonuses, onBack) {
+    openModal({
+      title: '🃏 国カードゲット！！',
+      bodyHtml: `
+        ${renderCountryDetailCardHtml(countryId)}
+        ${bonuses && bonuses.length ? `<div style="margin-top:10px;text-align:center;color:#b45309;font-weight:900;">${bonuses.join('<br>')}</div>` : ''}
+      `,
+      footerHtml: `<button id="btn-card-pop-ok" class="btn btn-primary btn-lg">お店にもどる</button>`
+    });
+    $('btn-card-pop-ok').onclick = () => { AUDIO.playClick(); onBack(); };
+  }
+
+  // ================= COUNTRY DETAIL CARD HTML =================
+  function renderCountryDetailCardHtml(countryId) {
+    const c = DATA.getCountry(countryId);
+    if (!c) return '';
+    const rInfo = DATA.getRarityInfo(c.rarity);
+    const regInfo = DATA.getRegionInfo(c.region);
+    return `
+      <div class="country-detail-card" style="border-color:${rInfo.border};background:${rInfo.bg};">
+        <div class="country-detail-visual">
+          <img src="${BALL.getBallDataURL(c.id, 148, 'happy')}" alt="${c.name}" />
+          <div>
+            <span class="rarity-badge" style="background:${rInfo.color};color:#fff;">${rInfo.label}</span>
+          </div>
+        </div>
+        <div class="country-detail-info">
+          <div class="country-detail-name">
+            <span>${c.name}</span>
+            <span style="font-size:13px;background:${regInfo.bg};color:${regInfo.color};padding:3px 10px;border-radius:999px;">${regInfo.icon} ${regInfo.name}</span>
+          </div>
+          <div class="info-grid">
+            <div class="info-row"><strong>🏛️ 首都:</strong>${c.capital}</div>
+            <div class="info-row"><strong>🎁 名産品:</strong>${c.specialty}</div>
+            <div class="info-row"><strong>🍽️ 有名な食べ物:</strong>${c.food}</div>
+            <div class="info-row"><strong>🗺️ 世界遺産・観光地:</strong>${c.landmark}</div>
+          </div>
+          <div class="trivia-box">💡 雑学：${c.trivia}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ================= 193-COUNTRY DEX MODAL =================
+  function openDexModal() {
+    const st = ENGINE.getState();
+    let selPlayerIdx = st.currentPlayerIndex;
+    let selRegion = 'all';
+    let selFilter = 'all'; // all | owned | unowned
+
+    function renderDex() {
+      const p = st.players[selPlayerIdx];
+      const totalOwned = ENGINE.getUniqueCardCount(p);
+
+      let list = selRegion === 'all' ? DATA.COUNTRIES : (DATA.BY_REGION[selRegion] || []);
+      if (selFilter === 'owned') list = list.filter(c => (p.cards[c.id] || 0) > 0);
+      if (selFilter === 'unowned') list = list.filter(c => !(p.cards[c.id] > 0));
+
+      const playerTabs = st.players.map((pl, idx) => `
+        <button class="tab-btn ${idx === selPlayerIdx ? 'active' : ''}" data-pidx="${idx}">
+          ${pl.name} (${ENGINE.getUniqueCardCount(pl)}/193)
+        </button>
+      `).join('');
+
+      const regionTabs = `
+        <button class="btn btn-sm ${selRegion === 'all' ? 'btn-primary' : 'btn-secondary'} dex-reg" data-reg="all">🌍 すべて</button>
+        ${Object.values(DATA.REGIONS).map(r => {
+          const prog = ENGINE.getRegionProgress(p, r.id);
+          return `<button class="btn btn-sm ${selRegion === r.id ? 'btn-primary' : 'btn-secondary'} dex-reg" data-reg="${r.id}">${r.icon} ${r.name} (${prog.owned}/${prog.total})</button>`;
+        }).join('')}
+      `;
+
+      openModal({
+        title: `📖 ワールド図鑑 — ${p.name}（${totalOwned} / ${DATA.TOTAL_COUNTRIES}カ国）`,
+        bodyHtml: `
+          <div class="tabs">${playerTabs}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">${regionTabs}</div>
+          <div style="display:flex;gap:6px;margin-bottom:8px;">
+            <button class="btn btn-sm ${selFilter === 'all' ? 'btn-gold' : 'btn-secondary'} dex-flt" data-f="all">ぜんぶ表示</button>
+            <button class="btn btn-sm ${selFilter === 'owned' ? 'btn-gold' : 'btn-secondary'} dex-flt" data-f="owned">持っている国のみ</button>
+            <button class="btn btn-sm ${selFilter === 'unowned' ? 'btn-gold' : 'btn-secondary'} dex-flt" data-f="unowned">まだの国のみ</button>
+          </div>
+          <div id="dex-detail-preview"></div>
+          <div class="dex-grid">
+            ${list.map(c => {
+              const cnt = p.cards[c.id] || 0;
+              const rInfo = DATA.getRarityInfo(c.rarity);
+              return `
+                <div class="dex-card ${cnt === 0 ? 'unowned' : ''}" data-cid="${c.id}" style="border-color:${cnt > 0 ? rInfo.border : '#e2e8f0'};">
+                  ${cnt > 0 ? `<span class="dex-count-badge">×${cnt}</span>` : ''}
+                  <img src="${BALL.getBallDataURL(c.id, 72)}" alt="${c.name}" loading="lazy" />
+                  <div class="dex-card-name">${c.name}</div>
+                  <div style="font-size:10px;color:${rInfo.color};font-weight:900;">${rInfo.stars}</div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        `,
+        footerHtml: `<button id="btn-dex-close" class="btn btn-secondary">とじる</button>`,
+        closable: true
+      });
+
+      $('btn-dex-close').onclick = () => { AUDIO.playClick(); closeModal(); };
+      document.querySelectorAll('.tabs .tab-btn').forEach(b => {
+        b.onclick = () => { AUDIO.playClick(); selPlayerIdx = Number(b.dataset.pidx); renderDex(); };
+      });
+      document.querySelectorAll('.dex-reg').forEach(b => {
+        b.onclick = () => { AUDIO.playClick(); selRegion = b.dataset.reg; renderDex(); };
+      });
+      document.querySelectorAll('.dex-flt').forEach(b => {
+        b.onclick = () => { AUDIO.playClick(); selFilter = b.dataset.f; renderDex(); };
+      });
+      document.querySelectorAll('.dex-card').forEach(card => {
+        card.onclick = () => {
+          AUDIO.playClick();
+          const cid = card.dataset.cid;
+          const cnt = p.cards[cid] || 0;
+          const box = $('dex-detail-preview');
+          if (cnt > 0) {
+            box.innerHTML = `<div style="margin-bottom:12px;">${renderCountryDetailCardHtml(cid)}</div>`;
+          } else {
+            const c = DATA.getCountry(cid);
+            box.innerHTML = `<div style="margin-bottom:12px;padding:12px;background:#f1f5f9;border-radius:12px;text-align:center;font-weight:800;color:#475569;">🔒 「${c.name}」（${DATA.getRegionInfo(c.region).name}）はまだ手に入れていないよ！カードを集めると詳しい図鑑が読めるようになるよ！</div>`;
+          }
+          box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        };
+      });
+    }
+
+    renderDex();
+  }
+
+  // ================= PETS MODAL =================
+  function openPetsModal() {
+    const p = ENGINE.getCurrentPlayer();
+    const eggsHtml = p.eggs.length > 0 ? `
+      <div style="background:#fef9c3;border:2px solid #facc15;border-radius:14px;padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;gap:12px;">
+        <img src="${PETR.getPetDataURL('egg', 72)}" style="width:54px;height:54px;" />
+        <div style="font-weight:800;font-size:14px;color:#854d0e;">
+          孵化まちのタマゴ：${p.eggs.map(e => `🥚 あと${e.turnsLeft}ターン`).join(' / ')}
+        </div>
+      </div>
+    ` : '';
+
+    openModal({
+      title: `🧸 ${p.name}のぬいぐるみペットたち（${p.pets.length} / ${IP.PET_LIST.length}匹）`,
+      bodyHtml: `
+        ${eggsHtml}
+        <p style="font-size:13px;color:#475569;font-weight:700;margin-bottom:12px;">イベントで「ふしぎなタマゴ」を見つけると仲間になるよ！同じペットは被らず、何匹でも後ろをついてサポートしてくれるよ！</p>
+        <div class="pet-grid">
+          ${IP.PET_LIST.map(pet => {
+            const owned = p.pets.includes(pet.id);
+            return `
+              <div class="pet-card ${owned ? 'owned' : 'locked'}">
+                <img src="${PETR.getPetDataURL(pet.id, 112)}" alt="${pet.name}" />
+                <div style="font-size:16px;font-weight:900;margin-top:4px;">${pet.name}</div>
+                <div style="font-size:11px;font-weight:800;color:#db2777;">${owned ? '✨ いっしょに旅してるよ！' : '🔒 まだ出会っていないよ'}</div>
+                <div style="font-size:12px;font-weight:900;margin-top:6px;color:#1e293b;">${pet.abilityTitle}</div>
+                <div style="font-size:11px;color:#475569;margin-top:2px;">${pet.abilityDesc}</div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `,
+      footerHtml: `<button id="btn-pet-close" class="btn btn-secondary">とじる</button>`,
+      closable: true
+    });
+    $('btn-pet-close').onclick = () => { AUDIO.playClick(); closeModal(); };
+  }
+
+  // ================= SAVE / LOAD MODAL =================
+  function openSaveLoadModal(fromTitle = false) {
+    function renderSlots() {
+      const slots = [1, 2, 3].map(num => {
+        const sum = ENGINE.getSlotSummary(num);
+        const desc = sum
+          ? `${sum.turn}ターン目（${new Date(sum.updatedAt).toLocaleString('ja-JP')}）<br>${sum.players.map(p => `${p.name}:${p.cards}/193`).join('・')}`
+          : 'あきスロット';
+        return `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;background:#f8fafc;border:2px solid #e2e8f0;border-radius:14px;padding:12px;margin-bottom:10px;flex-wrap:wrap;">
+            <div>
+              <div style="font-weight:900;font-size:15px;">スロット ${num}</div>
+              <div style="font-size:12px;color:#475569;">${desc}</div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              ${!fromTitle ? `<button class="btn btn-primary btn-sm slot-save" data-n="${num}">💾 セーブ</button>` : ''}
+              <button class="btn btn-gold btn-sm slot-load" data-n="${num}" ${!sum ? 'disabled' : ''}>📂 ロード</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      openModal({
+        title: '💾 セーブ・ロード（続きから遊べるよ！）',
+        bodyHtml: `
+          <p style="font-size:13px;color:#475569;font-weight:700;margin-bottom:12px;">
+            毎ターン自動でオートセーブされるよ！好きなスロットに保存したり、ファイルに書き出して別の日に遊ぶこともできるよ。
+          </p>
+          ${slots}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:2px dashed #e2e8f0;">
+            ${!fromTitle ? `<button id="btn-export-json" class="btn btn-secondary btn-sm">📤 セーブファイルを書き出す</button>` : ''}
+            <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+              📥 セーブファイルを読み込む
+              <input id="inp-import-json" type="file" accept=".json" style="display:none;" />
+            </label>
+          </div>
+        `,
+        footerHtml: `<button id="btn-sl-close" class="btn btn-secondary">とじる</button>`,
+        closable: true
+      });
+
+      $('btn-sl-close').onclick = () => { AUDIO.playClick(); closeModal(); };
+      document.querySelectorAll('.slot-save').forEach(b => {
+        b.onclick = () => {
+          AUDIO.playCorrect();
+          ENGINE.saveSlot(Number(b.dataset.n));
+          renderSlots();
+        };
+      });
+      document.querySelectorAll('.slot-load').forEach(b => {
+        b.onclick = () => {
+          const s = ENGINE.loadSlot(Number(b.dataset.n));
+          if (!s) return;
+          AUDIO.playFanfare();
+          ENGINE.setState(s);
+          closeModal();
+          enterGameScreen(true);
+        };
+      });
+
+      const expBtn = $('btn-export-json');
+      if (expBtn) {
+        expBtn.onclick = () => {
+          const blob = new Blob([JSON.stringify(ENGINE.getState(), null, 2)], { type: 'application/json' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = `world-collection-turn${ENGINE.getState().turn}.json`;
+          a.click();
+        };
+      }
+      const impInp = $('inp-import-json');
+      if (impInp) {
+        impInp.onchange = (e) => {
+          const file = e.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            try {
+              const parsed = JSON.parse(reader.result);
+              if (parsed && parsed.players) {
+                ENGINE.setState(parsed);
+                ENGINE.saveAuto();
+                AUDIO.playFanfare();
+                closeModal();
+                enterGameScreen(true);
+              }
+            } catch {
+              alert('セーブファイルの読み込みに失敗しました。');
+            }
+          };
+          reader.readAsText(file);
+        };
+      }
+    }
+    renderSlots();
+  }
+
+  // ================= VICTORY MODAL (193 COUNTRIES COMPLETE!) =================
+  function showVictoryModal() {
+    AUDIO.playFanfare();
+    const st = ENGINE.getState();
+    const winner = st.players.find(p => p.id === st.winnerId) || st.players[0];
+
+    const rankings = [...st.players].sort((a, b) => ENGINE.getUniqueCardCount(b) - ENGINE.getUniqueCardCount(a));
+
+    openModal({
+      title: '🏆🎉 全193カ国コンプリート！優勝！！',
+      bodyHtml: `
+        <div style="text-align:center;padding:10px;">
+          <img src="${BALL.getBallDataURL(winner.avatarId, 140, 'happy')}" style="width:128px;height:128px;" />
+          <div style="font-size:26px;font-weight:900;color:#d97706;margin-top:6px;">
+            👑 ${winner.name} が完全制覇！！
+          </div>
+          <p style="font-weight:800;color:#475569;margin:8px 0 16px;">
+            ${st.turn}ターン目の大冒険の末、世界の国カード全${DATA.TOTAL_COUNTRIES}種類をコンプリートしました！
+          </p>
+          <div style="display:flex;flex-direction:column;gap:8px;text-align:left;">
+            ${rankings.map((p, i) => `
+              <div style="display:flex;align-items:center;justify-content:space-between;background:#f8fafc;border:2px solid #e2e8f0;border-radius:12px;padding:10px 14px;font-weight:800;">
+                <span>${i + 1}位：${p.name}</span>
+                <span>🃏 ${ENGINE.getUniqueCardCount(p)}/193 ・ 💰 ${p.money.toLocaleString()}G ・ ❓クイズ正解 ${p.stats.quizCorrect}回</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `,
+      footerHtml: `<button id="btn-back-title" class="btn btn-primary btn-lg">タイトルにもどる</button>`
+    });
+    $('btn-back-title').onclick = () => {
+      AUDIO.playClick();
+      closeModal();
+      $('game-screen').classList.remove('active');
+      $('title-screen').classList.add('active');
+      initTitleScreen();
+    };
+  }
+
+  // Boot!
+  window.addEventListener('DOMContentLoaded', initTitleScreen);
+})();
