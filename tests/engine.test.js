@@ -15,6 +15,7 @@ require('../js/data/countries_af.js');
 require('../js/data/countries_am_oc.js');
 require('../js/data/countries.js');
 require('../js/data/itemsAndPets.js');
+require('../js/data/worldGeo.js');
 require('../js/data/boardData.js');
 require('../js/gameEngine.js');
 
@@ -22,6 +23,10 @@ const DATA = window.WC_DATA;
 const BOARD = window.WC_BOARD;
 const IP = window.WC_ITEMS_PETS;
 const ENGINE = window.WC_ENGINE;
+
+assert.strictEqual(BOARD.CITIES.length, 48, 'Must have 48 major world cities');
+assert(BOARD.NODE_LIST.length >= 400, `Expected 400+ spaces, got ${BOARD.NODE_LIST.length}`);
+console.log(`Board verified: ${BOARD.CITIES.length} cities, ${BOARD.NODE_LIST.length} total spaces!`);
 
 // 1. Verify 193 countries
 assert.strictEqual(DATA.TOTAL_COUNTRIES, 193, 'Must have exactly 193 UN member countries');

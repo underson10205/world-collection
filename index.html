@@ -17,27 +17,93 @@
       <h1 class="game-title">🌍 ワールドコレクション</h1>
       <p class="title-sub">世界の193カ国カードを集めて、一番最初に図鑑をフルコンプリートしよう！</p>
 
-      <div id="resume-box" class="resume-box hidden">
-        <div class="resume-info" id="resume-info"></div>
-        <button id="btn-resume-auto" class="btn btn-gold btn-lg">▶️ つづきから遊ぶ</button>
+      <div class="mode-tabs" id="title-mode-tabs">
+        <button class="mode-tab active" data-mode="online">🌐 べつべつの端末で遊ぶ (2〜4人)</button>
+        <button class="mode-tab" data-mode="local">🏠 1台で順番に遊ぶ (2〜4人)</button>
       </div>
 
-      <div class="setup-section">
-        <div class="setup-row">
-          <label class="setup-label">あそぶ人数</label>
-          <div class="count-pills" id="player-count-pills">
-            <button class="pill active" data-count="2">2人</button>
-            <button class="pill" data-count="3">3人</button>
-            <button class="pill" data-count="4">4人</button>
+      <!-- ===== ONLINE MULTI-DEVICE SETUP ===== -->
+      <div id="online-panel">
+        <div class="setup-section">
+          <div style="font-weight:900;font-size:14px;margin-bottom:8px;color:#1e3a8a;">👤 あなたのプロフィール</div>
+          <div class="player-setup-item" style="max-width:420px;margin:0 auto;">
+            <button id="my-avatar-btn" class="setup-avatar-btn" title="タップでキャラ変更" style="border-color:#2563eb;">
+              <img id="my-avatar-img" alt="" />
+            </button>
+            <div style="flex:1;min-width:0;text-align:left;">
+              <input id="my-name-input" class="setup-name-input" type="text" maxlength="10" value="プレイヤー" />
+              <div id="my-avatar-hint" class="setup-avatar-hint">アイコンを押して国を変更</div>
+            </div>
           </div>
         </div>
 
-        <div id="player-setup-list" class="player-setup-list"></div>
+        <div id="online-entry-actions">
+          <div class="online-grid">
+            <div class="online-card">
+              <div class="online-card-title">👑 へやをつくる（ホスト）</div>
+              <p class="online-card-desc">4けたのコードとQRコードを作って、みんなのPC・タブレットを招待しよう！</p>
+              <button id="btn-host-new" class="btn btn-primary btn-lg" style="width:100%;">🛫 新しい旅のへやをつくる</button>
+              <button id="btn-host-resume" class="btn btn-gold hidden" style="width:100%;margin-top:8px;">▶️ つづきからへやをつくる</button>
+              <button id="btn-host-slot" class="btn btn-secondary btn-sm" style="width:100%;margin-top:8px;">💾 セーブスロットからへやをつくる</button>
+            </div>
+
+            <div class="online-card">
+              <div class="online-card-title">🚪 へやにはいる（ゲスト）</div>
+              <p class="online-card-desc">ホストの画面に出ている4けたのへやコードを入れて参加しよう！</p>
+              <input id="join-code-input" class="code-input" type="text" inputmode="numeric" maxlength="4" placeholder="例: 1234" />
+              <button id="btn-join-room" class="btn btn-green btn-lg" style="width:100%;margin-top:8px;">🚪 へやにはいる！</button>
+              <div id="join-error-msg" style="color:#dc2626;font-size:12px;font-weight:800;margin-top:6px;min-height:18px;"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Lobby (shown after creating or joining a room) -->
+        <div id="online-lobby" class="lobby-box hidden">
+          <div class="lobby-header">
+            <div>
+              <div style="font-size:12px;font-weight:800;color:#64748b;">へやコード</div>
+              <div id="lobby-code" class="lobby-code">----</div>
+            </div>
+            <div id="lobby-qr" class="lobby-qr"></div>
+            <div style="text-align:left;flex:1;min-width:180px;">
+              <div id="lobby-status" style="font-weight:900;color:#1d4ed8;font-size:14px;">みんなを待っています…</div>
+              <button id="btn-copy-invite" class="btn btn-secondary btn-sm" style="margin-top:6px;">🔗 招待URLをコピー</button>
+            </div>
+          </div>
+
+          <div id="lobby-members" class="lobby-members"></div>
+
+          <div style="display:flex;justify-content:center;gap:10px;margin-top:12px;flex-wrap:wrap;">
+            <button id="btn-lobby-start" class="btn btn-primary btn-xl hidden">🛫 みんなで旅をはじめる！</button>
+            <button id="btn-lobby-leave" class="btn btn-secondary">へやを出る</button>
+          </div>
+        </div>
       </div>
 
-      <div class="title-actions">
-        <button id="btn-start-new" class="btn btn-primary btn-xl">🛫 新しい旅をはじめる！</button>
-        <button id="btn-open-load-title" class="btn btn-secondary">💾 セーブスロットから開く</button>
+      <!-- ===== LOCAL SINGLE-DEVICE SETUP ===== -->
+      <div id="local-panel" class="hidden">
+        <div id="resume-box" class="resume-box hidden">
+          <div class="resume-info" id="resume-info"></div>
+          <button id="btn-resume-auto" class="btn btn-gold btn-lg">▶️ つづきから遊ぶ</button>
+        </div>
+
+        <div class="setup-section">
+          <div class="setup-row">
+            <label class="setup-label">あそぶ人数</label>
+            <div class="count-pills" id="player-count-pills">
+              <button class="pill active" data-count="2">2人</button>
+              <button class="pill" data-count="3">3人</button>
+              <button class="pill" data-count="4">4人</button>
+            </div>
+          </div>
+
+          <div id="player-setup-list" class="player-setup-list"></div>
+        </div>
+
+        <div class="title-actions">
+          <button id="btn-start-new" class="btn btn-primary btn-xl">🛫 1台で旅をはじめる！</button>
+          <button id="btn-open-load-title" class="btn btn-secondary">💾 セーブスロットから開く</button>
+        </div>
       </div>
 
       <div class="pet-preview-strip" id="title-pet-strip"></div>
@@ -50,6 +116,7 @@
     <header class="top-hud">
       <div class="hud-left">
         <div class="turn-pill">🗓️ <span id="hud-turn">1</span>ターン目</div>
+        <div id="hud-room-pill" class="room-pill hidden">🌐 へや: <span id="hud-room-code">----</span></div>
         <div id="hud-players" class="hud-players"></div>
       </div>
       <div class="hud-right">
@@ -119,13 +186,17 @@
   </div>
 
   <!-- Scripts -->
+  <script src="lib/peerjs.min.js"></script>
+  <script src="lib/qrcode.min.js"></script>
   <script src="js/data/countries_asia_eu.js"></script>
   <script src="js/data/countries_af.js"></script>
   <script src="js/data/countries_am_oc.js"></script>
   <script src="js/data/countries.js"></script>
   <script src="js/data/itemsAndPets.js"></script>
+  <script src="js/data/worldGeo.js"></script>
   <script src="js/data/boardData.js"></script>
   <script src="js/audio.js"></script>
+  <script src="js/network.js"></script>
   <script src="js/countryBallRenderer.js"></script>
   <script src="js/petRenderer.js"></script>
   <script src="js/mapRenderer.js"></script>

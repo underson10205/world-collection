@@ -1,4 +1,4 @@
-// World Collection - Main UI Controller & Game Flow
+// World Collection - Main UI Controller (Online 2-4 Multi-Device + Local Mode)
 (() => {
   const DATA = window.WC_DATA;
   const BOARD = window.WC_BOARD;
@@ -8,8 +8,9 @@
   const BALL = window.WC_BALL;
   const PETR = window.WC_PET_RENDERER;
   const AUDIO = window.WC_AUDIO;
+  const NET = window.WC_NET;
 
-  // Title setup state
+  // Local mode setup state
   let setupCount = 2;
   let setupPlayers = [
     { name: 'プレイヤー1', avatarIdx: 0 },
@@ -18,12 +19,34 @@
     { name: 'プレイヤー4', avatarIdx: 3 }
   ];
 
-  let currentReachable = null; // Map<nodeId, path[]>
+  // Online mode state
+  let onlineMode = false;
+  let myProfile = { name: 'プレイヤー', avatarIdx: 0 };
+  let myPlayerId = null;     // 'p_1' .. 'p_4' when online
+  let seatMap = {};          // clientId -> playerId
+  let lobbyMembers = [];     // [{ clientId, name, avatarId, seatIdx }]
+  let resumeStateForLobby = null; // If hosting a saved game!
+  let pendingTradeOffer = null;   // For online trade negotiation
+
+  let currentReachable = null;
   let rafId = null;
   let lastFrame = 0;
+  let mapInitialized = false;
 
-  // DOM helpers
   const $ = (id) => document.getElementById(id);
+
+  function isMyTurn() {
+    if (!onlineMode) return true;
+    const cur = ENGINE.getCurrentPlayer();
+    return !!(cur && cur.id === myPlayerId);
+  }
+
+  function getMyPlayer() {
+    const st = ENGINE.getState();
+    if (!st) return null;
+    if (!onlineMode) return ENGINE.getCurrentPlayer();
+    return st.players.find(p => p.id === myPlayerId) || ENGINE.getCurrentPlayer();
+  }
 
   // ================= MODAL SYSTEM =================
   function openModal({ title, bodyHtml, footerHtml = '', closable = false, onClose = null }) {
@@ -46,16 +69,206 @@
 
   function showBanner(text) {
     const el = $('map-banner');
-    if (!text) {
-      el.classList.add('hidden');
-    } else {
+    if (!text) el.classList.add('hidden');
+    else {
       el.textContent = text;
       el.classList.remove('hidden');
     }
   }
 
+  // ================= NETWORK SYNC =================
+  function pushStateToNetwork(extraType = null, extraPayload = null) {
+    if (!onlineMode) return;
+    const st = ENGINE.getState();
+    if (NET.isHost()) {
+      ENGINE.saveAuto();
+      NET.broadcast('sync_state', { state: st });
+      if (extraType) NET.broadcast(extraType, extraPayload);
+    } else if (NET.isGuest()) {
+      NET.send('sync_state', { state: st });
+      if (extraType) NET.send(extraType, extraPayload);
+    }
+  }
+
+  function setupNetworkHandlers() {
+    NET.on('peer_joined', (cid) => {
+      if (!NET.isHost()) return;
+      AUDIO.playCoin();
+      // Ask guest to send profile, and send current lobby
+      NET.sendTo(cid, 'lobby_update', {
+        members: lobbyMembers,
+        resumePlayers: resumeStateForLobby ? resumeStateForLobby.players.map(p => ({
+          id: p.id, name: p.name, avatarId: p.avatarId,
+          cards: Object.keys(p.cards).filter(k => p.cards[k] > 0).length
+        })) : null
+      });
+    });
+
+    NET.on('peer_left', (cid) => {
+      if (!NET.isHost()) return;
+      lobbyMembers = lobbyMembers.filter(m => m.clientId !== cid);
+      broadcastLobby();
+      renderLobbyUI();
+    });
+
+    NET.on('disconnected', () => {
+      if (onlineMode) {
+        showBanner('⚠️ ホストとの通信が切れました。もう一度接続してね。');
+      }
+    });
+
+    NET.on('message', (fromCid, type, payload) => {
+      // ---- LOBBY MESSAGES ----
+      if (type === 'hello' && NET.isHost()) {
+        const existing = lobbyMembers.find(m => m.clientId === fromCid);
+        if (existing) {
+          existing.name = payload.name;
+          existing.avatarId = payload.avatarId;
+        } else {
+          // Auto-assign first free seat if resume mode
+          let seatIdx = lobbyMembers.length;
+          if (resumeStateForLobby) {
+            const taken = new Set(lobbyMembers.map(m => m.seatIdx));
+            seatIdx = 0;
+            while (taken.has(seatIdx) && seatIdx < resumeStateForLobby.players.length) seatIdx++;
+          }
+          lobbyMembers.push({
+            clientId: fromCid,
+            name: payload.name || 'ゲスト',
+            avatarId: payload.avatarId || 'PL',
+            seatIdx
+          });
+        }
+        broadcastLobby();
+        renderLobbyUI();
+        return;
+      }
+
+      if (type === 'claim_seat' && NET.isHost()) {
+        const m = lobbyMembers.find(x => x.clientId === fromCid);
+        if (m) {
+          // Swap or claim
+          const other = lobbyMembers.find(x => x.seatIdx === payload.seatIdx && x.clientId !== fromCid);
+          if (other) other.seatIdx = m.seatIdx;
+          m.seatIdx = payload.seatIdx;
+          broadcastLobby();
+          renderLobbyUI();
+        }
+        return;
+      }
+
+      if (type === 'lobby_update' && NET.isGuest()) {
+        lobbyMembers = payload.members || [];
+        resumeStateForLobby = payload.resumePlayers ? { players: payload.resumePlayers } : null;
+        renderLobbyUI();
+        return;
+      }
+
+      if (type === 'game_start' && NET.isGuest()) {
+        seatMap = payload.seatMap || {};
+        myPlayerId = seatMap[NET.getClientId()] || payload.state.players[0].id;
+        ENGINE.setState(payload.state);
+        AUDIO.playFanfare();
+        enterGameScreen(payload.isResume);
+        return;
+      }
+
+      // ---- IN-GAME SYNC MESSAGES ----
+      if (type === 'sync_state') {
+        ENGINE.setState(payload.state);
+        if (NET.isHost()) {
+          ENGINE.saveAuto();
+          NET.broadcast('sync_state', payload, fromCid);
+        }
+        updateHUD();
+        if (payload.state.phase === 'finished') {
+          showVictoryModal();
+        }
+        return;
+      }
+
+      if (type === 'plane_anim') {
+        if (NET.isHost()) NET.broadcast('plane_anim', payload, fromCid);
+        MAP.startPlaneAnimation(payload.playerIndex, payload.path, () => {
+          updateHUD();
+        });
+        return;
+      }
+
+      if (type === 'turn_advance') {
+        if (NET.isHost()) NET.broadcast('turn_advance', payload, fromCid);
+        ENGINE.setState(payload.state);
+        if (NET.isHost()) ENGINE.saveAuto();
+        updateHUD();
+        if (ENGINE.getState().phase === 'finished') {
+          showVictoryModal();
+        } else if (isMyTurn()) {
+          beginTurn();
+        } else {
+          const cur = ENGINE.getCurrentPlayer();
+          if (cur) {
+            MAP.focusNode(cur.nodeId, 0.72);
+            showBanner(`✈️ ${cur.name}のターン！（見守り中…図鑑やペットは見られるよ）`);
+          }
+        }
+        return;
+      }
+
+      // ---- ONLINE TRADE NEGOTIATION ----
+      if (type === 'trade_offer') {
+        if (NET.isHost() && payload.toPlayerId !== myPlayerId) {
+          // Relay to target guest
+          const targetCid = Object.keys(seatMap).find(c => seatMap[c] === payload.toPlayerId);
+          if (targetCid) NET.sendTo(targetCid, 'trade_offer', payload);
+          return;
+        }
+        if (payload.toPlayerId === myPlayerId) {
+          showIncomingTradeOfferModal(payload);
+        }
+        return;
+      }
+
+      if (type === 'trade_response') {
+        if (NET.isHost() && payload.toPlayerId !== myPlayerId) {
+          const targetCid = Object.keys(seatMap).find(c => seatMap[c] === payload.toPlayerId);
+          if (targetCid) NET.sendTo(targetCid, 'trade_response', payload);
+          return;
+        }
+        if (payload.toPlayerId === myPlayerId && pendingTradeOffer) {
+          const cb = pendingTradeOffer;
+          pendingTradeOffer = null;
+          cb(payload.accepted);
+        }
+        return;
+      }
+    });
+  }
+
+  function broadcastLobby() {
+    if (!NET.isHost()) return;
+    NET.broadcast('lobby_update', {
+      members: lobbyMembers,
+      resumePlayers: resumeStateForLobby ? resumeStateForLobby.players.map(p => ({
+        id: p.id, name: p.name, avatarId: p.avatarId,
+        cards: Object.keys(p.cards).filter(k => p.cards[k] > 0).length
+      })) : null
+    });
+  }
+
   // ================= TITLE SCREEN =================
   function initTitleScreen() {
+    onlineMode = false;
+    myPlayerId = null;
+    resumeStateForLobby = null;
+    NET.close();
+    setupNetworkHandlers();
+
+    // Load saved profile from localStorage
+    try {
+      const savedProf = JSON.parse(localStorage.getItem('wc_my_profile') || 'null');
+      if (savedProf) myProfile = savedProf;
+    } catch {}
+
     // Pet preview strip
     $('title-pet-strip').innerHTML = IP.PET_LIST.map(p => `
       <div class="pet-preview-chip">
@@ -64,18 +277,72 @@
       </div>
     `).join('');
 
-    // Auto-save resume check
+    // Mode tabs (Online vs Local)
+    $('title-mode-tabs').querySelectorAll('.mode-tab').forEach(btn => {
+      btn.onclick = () => {
+        AUDIO.playClick();
+        const mode = btn.dataset.mode;
+        $('title-mode-tabs').querySelectorAll('.mode-tab').forEach(b => b.classList.toggle('active', b === btn));
+        $('online-panel').classList.toggle('hidden', mode !== 'online');
+        $('local-panel').classList.toggle('hidden', mode !== 'local');
+      };
+    });
+
+    // Online Profile UI
+    function renderMyProfile() {
+      const av = IP.AVATAR_CHOICES[myProfile.avatarIdx % IP.AVATAR_CHOICES.length];
+      $('my-avatar-img').src = BALL.getBallDataURL(av.id, 96);
+      $('my-name-input').value = myProfile.name;
+      $('my-avatar-hint').textContent = `${av.name}（タップで変更）`;
+      try { localStorage.setItem('wc_my_profile', JSON.stringify(myProfile)); } catch {}
+    }
+    renderMyProfile();
+    $('my-avatar-btn').onclick = () => {
+      AUDIO.playClick();
+      myProfile.avatarIdx = (myProfile.avatarIdx + 1) % IP.AVATAR_CHOICES.length;
+      renderMyProfile();
+    };
+    $('my-name-input').oninput = (e) => {
+      myProfile.name = e.target.value;
+      try { localStorage.setItem('wc_my_profile', JSON.stringify(myProfile)); } catch {}
+    };
+
+    // Auto-save check (both Online & Local)
     const autoSum = ENGINE.getSlotSummary('auto');
     if (autoSum) {
       $('resume-box').classList.remove('hidden');
+      $('btn-host-resume').classList.remove('hidden');
       const dtStr = new Date(autoSum.updatedAt).toLocaleString('ja-JP');
       const pStr = autoSum.players.map(p => `${p.name}(${p.cards}/193)`).join('・');
       $('resume-info').innerHTML = `<div>💾 オートセーブあり（${autoSum.turn}ターン目 / ${dtStr}）</div><div>${pStr}</div>`;
+      $('btn-host-resume').textContent = `▶️ つづきからへやをつくる（${autoSum.turn}ターン目）`;
     } else {
       $('resume-box').classList.add('hidden');
+      $('btn-host-resume').classList.add('hidden');
     }
 
-    // Player count pills
+    // Online Host Buttons
+    $('btn-host-new').onclick = () => startHostLobby(null);
+    $('btn-host-resume').onclick = () => {
+      const s = ENGINE.loadAuto();
+      if (s) startHostLobby(s);
+    };
+    $('btn-host-slot').onclick = () => {
+      AUDIO.playClick();
+      openSaveLoadModal(true, (loadedState) => startHostLobby(loadedState));
+    };
+
+    // Online Guest Join Button
+    $('btn-join-room').onclick = () => startGuestJoin($('join-code-input').value);
+    $('btn-lobby-leave').onclick = () => {
+      AUDIO.playClick();
+      NET.close();
+      $('online-lobby').classList.add('hidden');
+      $('online-entry-actions').classList.remove('hidden');
+    };
+    $('btn-lobby-start').onclick = () => hostStartOnlineGame();
+
+    // Local Setup
     $('player-count-pills').querySelectorAll('.pill').forEach(btn => {
       btn.onclick = () => {
         AUDIO.playClick();
@@ -84,20 +351,20 @@
         renderSetupPlayers();
       };
     });
-
     renderSetupPlayers();
 
     $('btn-start-new').onclick = () => {
+      onlineMode = false;
       AUDIO.playFanfare();
       const configs = setupPlayers.slice(0, setupCount).map((sp, i) => ({
         name: (sp.name || '').trim() || `プレイヤー${i + 1}`,
         avatarId: IP.AVATAR_CHOICES[sp.avatarIdx % IP.AVATAR_CHOICES.length].id
       }));
       ENGINE.newGame(configs);
-      enterGameScreen();
+      enterGameScreen(false);
     };
-
     $('btn-resume-auto').onclick = () => {
+      onlineMode = false;
       AUDIO.playClick();
       const s = ENGINE.loadAuto();
       if (s) {
@@ -105,11 +372,189 @@
         enterGameScreen(true);
       }
     };
-
     $('btn-open-load-title').onclick = () => {
+      onlineMode = false;
       AUDIO.playClick();
       openSaveLoadModal(true);
     };
+
+    // Auto-fill room code from URL (?room=1234)
+    const params = new URLSearchParams(window.location.search);
+    const urlRoom = params.get('room');
+    if (urlRoom && /^\d{4}$/.test(urlRoom)) {
+      $('join-code-input').value = urlRoom;
+      $('join-error-msg').style.color = '#1d4ed8';
+      $('join-error-msg').textContent = `へやコード「${urlRoom}」を入力したよ！名前を決めて「へやにはいる！」を押してね！`;
+    }
+  }
+
+  async function startHostLobby(savedStateOrNull) {
+    AUDIO.playClick();
+    onlineMode = true;
+    resumeStateForLobby = savedStateOrNull;
+    const av = IP.AVATAR_CHOICES[myProfile.avatarIdx % IP.AVATAR_CHOICES.length];
+    lobbyMembers = [{
+      clientId: 'host',
+      name: (myProfile.name || '').trim() || 'ホスト',
+      avatarId: av.id,
+      seatIdx: 0
+    }];
+
+    $('online-entry-actions').classList.add('hidden');
+    $('online-lobby').classList.remove('hidden');
+    $('lobby-code').textContent = '作成中…';
+    $('lobby-status').textContent = 'へやを準備しています…';
+
+    const roomCode = await NET.host();
+    $('lobby-code').textContent = roomCode;
+    renderLobbyQR(roomCode);
+    renderLobbyUI();
+  }
+
+  async function startGuestJoin(codeInput) {
+    const code = String(codeInput || '').trim();
+    if (!/^\d{4}$/.test(code)) {
+      $('join-error-msg').style.color = '#dc2626';
+      $('join-error-msg').textContent = '4けたの数字コードを入れてね！';
+      return;
+    }
+    AUDIO.playClick();
+    $('join-error-msg').style.color = '#1d4ed8';
+    $('join-error-msg').textContent = `へや「${code}」に接続中…`;
+    $('btn-join-room').disabled = true;
+
+    try {
+      await NET.join(code);
+      onlineMode = true;
+      const av = IP.AVATAR_CHOICES[myProfile.avatarIdx % IP.AVATAR_CHOICES.length];
+      NET.send('hello', {
+        name: (myProfile.name || '').trim() || 'ゲスト',
+        avatarId: av.id
+      });
+      $('online-entry-actions').classList.add('hidden');
+      $('online-lobby').classList.remove('hidden');
+      $('lobby-code').textContent = code;
+      renderLobbyQR(code);
+      $('lobby-status').textContent = '接続完了！ホストがスタートするのを待っています…';
+    } catch (err) {
+      $('join-error-msg').style.color = '#dc2626';
+      $('join-error-msg').textContent = err.message || '接続できませんでした';
+    } finally {
+      $('btn-join-room').disabled = false;
+    }
+  }
+
+  function renderLobbyQR(roomCode) {
+    const qrBox = $('lobby-qr');
+    qrBox.innerHTML = '';
+    const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${roomCode}`;
+    if (typeof window.QRCode !== 'undefined') {
+      try {
+        new window.QRCode(qrBox, { text: inviteUrl, width: 88, height: 88 });
+      } catch {}
+    }
+    $('btn-copy-invite').onclick = () => {
+      AUDIO.playClick();
+      navigator.clipboard?.writeText(inviteUrl).then(() => {
+        $('btn-copy-invite').textContent = '✅ コピーしたよ！';
+        setTimeout(() => { $('btn-copy-invite').textContent = '🔗 招待URLをコピー'; }, 1800);
+      }).catch(() => {});
+    };
+  }
+
+  function renderLobbyUI() {
+    const isHost = NET.isHost();
+    const myCid = NET.getClientId();
+    const isResume = !!resumeStateForLobby;
+
+    if (isResume) {
+      const savedPs = resumeStateForLobby.players;
+      $('lobby-status').textContent = isHost
+        ? `つづきからモード！みんなが担当キャラを選んだらスタートしてね（${lobbyMembers.length}/${savedPs.length}人）`
+        : '自分の担当キャラクターをえらんで待ってね！';
+
+      $('lobby-members').innerHTML = savedPs.map((sp, sIdx) => {
+        const claimed = lobbyMembers.find(m => m.seatIdx === sIdx);
+        const isMine = claimed && claimed.clientId === myCid;
+        return `
+          <div class="lobby-member-card" style="flex-direction:column;align-items:stretch;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <img src="${BALL.getBallDataURL(sp.avatarId, 64)}" />
+              <div>
+                <div style="font-weight:900;font-size:14px;">${sp.name}</div>
+                <div style="font-size:11px;color:#64748b;">図鑑 ${sp.cards ?? Object.keys(sp.cards || {}).length}/193</div>
+              </div>
+            </div>
+            <div style="font-size:12px;font-weight:800;color:${claimed ? '#16a34a' : '#94a3b8'};">
+              ${claimed ? `担当: ${claimed.name}${isMine ? ' (あなた)' : ''}` : 'だれも選んでいません'}
+            </div>
+            ${!isMine ? `<button class="btn btn-secondary btn-sm claim-seat-btn" data-sidx="${sIdx}">このキャラにする</button>` : ''}
+          </div>
+        `;
+      }).join('');
+
+      document.querySelectorAll('.claim-seat-btn').forEach(btn => {
+        btn.onclick = () => {
+          AUDIO.playClick();
+          const sIdx = Number(btn.dataset.sidx);
+          if (isHost) {
+            const me = lobbyMembers.find(m => m.clientId === 'host');
+            const other = lobbyMembers.find(m => m.seatIdx === sIdx && m.clientId !== 'host');
+            if (other) other.seatIdx = me.seatIdx;
+            me.seatIdx = sIdx;
+            broadcastLobby();
+            renderLobbyUI();
+          } else {
+            NET.send('claim_seat', { seatIdx: sIdx });
+          }
+        };
+      });
+    } else {
+      $('lobby-status').textContent = isHost
+        ? `参加者 ${lobbyMembers.length} / 4人（2人以上でスタートできるよ！）`
+        : `参加者 ${lobbyMembers.length} / 4人 — ホストのスタートを待っています…`;
+
+      $('lobby-members').innerHTML = lobbyMembers.map((m, idx) => `
+        <div class="lobby-member-card">
+          <img src="${BALL.getBallDataURL(m.avatarId, 64)}" />
+          <div>
+            <div style="font-weight:900;font-size:14px;">${m.name} ${m.clientId === myCid ? '<span class="you-tag">あなた</span>' : ''}</div>
+            <div style="font-size:11px;color:#64748b;">${idx === 0 ? '👑 ホスト' : `✈️ ゲスト${idx}`}</div>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    const startBtn = $('btn-lobby-start');
+    startBtn.classList.toggle('hidden', !isHost);
+    startBtn.disabled = lobbyMembers.length < 2;
+  }
+
+  function hostStartOnlineGame() {
+    if (!NET.isHost() || lobbyMembers.length < 2) return;
+    AUDIO.playFanfare();
+    seatMap = {};
+
+    if (resumeStateForLobby) {
+      ENGINE.setState(resumeStateForLobby);
+      const st = ENGINE.getState();
+      lobbyMembers.forEach(m => {
+        const p = st.players[m.seatIdx];
+        if (p) seatMap[m.clientId] = p.id;
+      });
+      myPlayerId = seatMap['host'] || st.players[0].id;
+      NET.broadcast('game_start', { state: st, seatMap, isResume: true });
+      enterGameScreen(true);
+    } else {
+      const configs = lobbyMembers.map(m => ({ name: m.name, avatarId: m.avatarId }));
+      const st = ENGINE.newGame(configs);
+      lobbyMembers.forEach((m, idx) => {
+        seatMap[m.clientId] = st.players[idx].id;
+      });
+      myPlayerId = seatMap['host'];
+      NET.broadcast('game_start', { state: st, seatMap, isResume: false });
+      enterGameScreen(false);
+    }
   }
 
   function renderSetupPlayers() {
@@ -134,9 +579,7 @@
         sp.avatarIdx = (sp.avatarIdx + 1) % IP.AVATAR_CHOICES.length;
         renderSetupPlayers();
       };
-      div.querySelector('.setup-name-input').oninput = (e) => {
-        sp.name = e.target.value;
-      };
+      div.querySelector('.setup-name-input').oninput = (e) => { sp.name = e.target.value; };
       list.appendChild(div);
     }
   }
@@ -146,11 +589,25 @@
     $('title-screen').classList.remove('active');
     $('game-screen').classList.add('active');
 
-    MAP.init($('world-canvas'), handleMapNodeClick);
+    if (onlineMode) {
+      $('hud-room-pill').classList.remove('hidden');
+      $('hud-room-code').textContent = NET.getCode();
+      $('btn-open-save').classList.toggle('hidden', NET.isGuest());
+    } else {
+      $('hud-room-pill').classList.add('hidden');
+      $('btn-open-save').classList.remove('hidden');
+    }
+
+    if (!mapInitialized) {
+      MAP.init($('world-canvas'), handleMapNodeClick);
+      mapInitialized = true;
+    } else {
+      MAP.resize();
+    }
     bindGameButtons();
 
-    const p = ENGINE.getCurrentPlayer();
-    if (p) MAP.focusNode(p.nodeId, 0.78);
+    const focusP = getMyPlayer() || ENGINE.getCurrentPlayer();
+    if (focusP) MAP.focusNode(focusP.nodeId, 0.72);
 
     updateHUD();
     startRenderLoop();
@@ -158,12 +615,16 @@
     const st = ENGINE.getState();
     if (st.phase === 'finished') {
       showVictoryModal();
-    } else if (!isResume || st.phase === 'turn_start') {
-      beginTurn();
+    } else if (isMyTurn()) {
+      if (!isResume || st.phase === 'turn_start') beginTurn();
+      else {
+        st.phase = 'ready';
+        updateHUD();
+        showBanner(`${ENGINE.getCurrentPlayer().name}のターン！サイコロをふろう！`);
+      }
     } else {
-      st.phase = 'ready';
-      updateHUD();
-      showBanner(`${p.name}のターン！サイコロをふろう！`);
+      const cur = ENGINE.getCurrentPlayer();
+      showBanner(`✈️ ${cur.name}のターン！（見守り中…図鑑やペットは見られるよ）`);
     }
   }
 
@@ -180,19 +641,19 @@
   }
 
   function bindGameButtons() {
-    $('btn-zoom-in').onclick = () => { AUDIO.playClick(); MAP.zoomBy(1.22); };
-    $('btn-zoom-out').onclick = () => { AUDIO.playClick(); MAP.zoomBy(0.82); };
+    $('btn-zoom-in').onclick = () => { AUDIO.playClick(); MAP.zoomBy(1.25); };
+    $('btn-zoom-out').onclick = () => { AUDIO.playClick(); MAP.zoomBy(0.8); };
     $('btn-fit-world').onclick = () => { AUDIO.playClick(); MAP.fitWorld(); };
     $('btn-focus-me').onclick = () => {
       AUDIO.playClick();
-      const p = ENGINE.getCurrentPlayer();
-      if (p) MAP.focusNode(p.nodeId, 0.85);
+      const p = getMyPlayer();
+      if (p) MAP.focusNode(p.nodeId, 0.82);
     };
     $('bar-mission').onclick = () => {
-      const p = ENGINE.getCurrentPlayer();
+      const p = getMyPlayer();
       if (p && p.mission) {
         AUDIO.playClick();
-        MAP.focusNode(p.mission.targetCityId, 0.9);
+        MAP.focusNode(p.mission.targetCityId, 0.85);
       }
     };
 
@@ -220,18 +681,21 @@
     const st = ENGINE.getState();
     if (!st) return;
     const cur = ENGINE.getCurrentPlayer();
+    const me = getMyPlayer() || cur;
 
     $('hud-turn').textContent = st.turn;
 
-    // Players strip
     $('hud-players').innerHTML = st.players.map((p, i) => {
       const count = ENGINE.getUniqueCardCount(p);
       const petIcons = p.pets.map(pid => IP.PETS[pid]?.emoji || '').join('');
+      const isMe = onlineMode && p.id === myPlayerId;
       return `
         <div class="hud-p-card ${i === st.currentPlayerIndex ? 'active' : ''}" data-pidx="${i}">
           <img src="${BALL.getBallDataURL(p.avatarId, 64)}" alt="" />
           <div class="hud-p-meta">
-            <div class="hud-p-name" style="color:${i === st.currentPlayerIndex ? '#fde047' : '#fff'}">${p.name} ${petIcons}</div>
+            <div class="hud-p-name" style="color:${i === st.currentPlayerIndex ? '#fde047' : '#fff'}">
+              ${p.name} ${petIcons}${isMe ? '<span class="you-tag">あなた</span>' : ''}
+            </div>
             <div class="hud-p-sub">💰${p.money.toLocaleString()}G ・ 🃏${count}/${DATA.TOTAL_COUNTRIES}</div>
           </div>
         </div>
@@ -241,31 +705,33 @@
     $('hud-players').querySelectorAll('.hud-p-card').forEach(el => {
       el.onclick = () => {
         const p = st.players[Number(el.dataset.pidx)];
-        if (p) MAP.focusNode(p.nodeId, 0.85);
+        if (p) MAP.focusNode(p.nodeId, 0.8);
       };
     });
 
-    // Event log
     $('log-list').innerHTML = st.log.slice(0, 6).map(line => `<li>${line}</li>`).join('');
 
-    // Bottom bar
-    if (cur) {
-      $('bar-avatar').src = BALL.getBallDataURL(cur.avatarId, 96);
-      $('bar-avatar').style.borderColor = cur.color;
-      $('bar-name').textContent = cur.name;
-      $('bar-money').textContent = `${cur.money.toLocaleString()} G`;
-      $('bar-cards').textContent = `🃏 ${ENGINE.getUniqueCardCount(cur)} / ${DATA.TOTAL_COUNTRIES}`;
-      if (cur.mission) {
-        $('bar-mission-text').textContent = `${cur.mission.targetCityName}へ「${cur.mission.itemName}」を届ける（賞金 ${cur.mission.reward.toLocaleString()}G）`;
+    // Bottom bar shows YOUR status in online mode (or current player in local mode)
+    if (me) {
+      $('bar-avatar').src = BALL.getBallDataURL(me.avatarId, 96);
+      $('bar-avatar').style.borderColor = me.color;
+      $('bar-name').textContent = me.name;
+      $('bar-money').textContent = `${me.money.toLocaleString()} G`;
+      $('bar-cards').textContent = `🃏 ${ENGINE.getUniqueCardCount(me)} / ${DATA.TOTAL_COUNTRIES}`;
+      if (me.mission) {
+        $('bar-mission-text').textContent = `${me.mission.targetCityName}へ「${me.mission.itemName}」を届ける（賞金 ${me.mission.reward.toLocaleString()}G）`;
       }
 
-      const itemCount = Object.values(cur.items).reduce((a, b) => a + b, 0);
+      const itemCount = Object.values(me.items).reduce((a, b) => a + b, 0);
       $('bar-item-count').textContent = itemCount;
 
-      const isReady = st.phase === 'ready';
-      const isChoosing = st.phase === 'choosing_move';
+      const myTurnNow = isMyTurn();
+      const isReady = myTurnNow && st.phase === 'ready';
+      const isChoosing = myTurnNow && st.phase === 'choosing_move';
       const totalDice = 1 + (st.extraDiceThisTurn || 0);
-      $('btn-roll-dice').textContent = totalDice > 1 ? `🎲 サイコロをふる！(シャチ効果で${totalDice}個!)` : '🎲 サイコロをふる！';
+      $('btn-roll-dice').textContent = !myTurnNow
+        ? `⏳ ${cur?.name || '相手'}のターン中…`
+        : (totalDice > 1 ? `🎲 サイコロをふる！(シャチ効果で${totalDice}個!)` : '🎲 サイコロをふる！');
       $('btn-roll-dice').disabled = !isReady;
       $('btn-use-item').disabled = !isReady || itemCount === 0;
       $('btn-cancel-move').classList.toggle('hidden', !isChoosing);
@@ -274,25 +740,27 @@
 
   // ================= TURN FLOW =================
   function beginTurn() {
-    const st = ENGINE.getState();
+    if (!isMyTurn()) return;
     const p = ENGINE.getCurrentPlayer();
     if (!p) return;
 
-    MAP.focusNode(p.nodeId, 0.82);
+    MAP.focusNode(p.nodeId, 0.78);
     const events = ENGINE.processTurnStart();
+    pushStateToNetwork();
     updateHUD();
 
     if (events.length > 0) {
       showTurnStartEventsModal(events, () => {
         if (ENGINE.getState().phase === 'finished') {
+          pushStateToNetwork();
           showVictoryModal();
         } else {
           updateHUD();
-          showBanner(`${p.name}のターン！サイコロをふるか、便利カードをつかおう！`);
+          showBanner(`🎯 あなたのターン（${p.name}）！サイコロをふろう！`);
         }
       });
     } else {
-      showBanner(`${p.name}のターン！サイコロをふろう！`);
+      showBanner(`🎯 ${p.name}のターン！サイコロをふろう！`);
     }
   }
 
@@ -328,7 +796,7 @@
   function handleRollDice(baseDiceCount) {
     const st = ENGINE.getState();
     const p = ENGINE.getCurrentPlayer();
-    if (!p || st.phase !== 'ready') return;
+    if (!p || !isMyTurn() || st.phase !== 'ready') return;
 
     const diceCount = baseDiceCount + (st.extraDiceThisTurn || 0);
     st.extraDiceThisTurn = 0;
@@ -343,12 +811,12 @@
 
     const diceStr = rolls.map(r => `[${r}]`).join(' + ');
     showBanner(`🎲 ${diceStr} ＝ ${sum}マス進む！光っているマスをクリックしてね！`);
-    MAP.focusNode(p.nodeId, 0.65);
+    MAP.focusNode(p.nodeId, 0.56);
   }
 
   function handleMapNodeClick(nodeId) {
     const st = ENGINE.getState();
-    if (st.phase !== 'choosing_move' || !currentReachable || !currentReachable.has(nodeId)) return;
+    if (!isMyTurn() || st.phase !== 'choosing_move' || !currentReachable || !currentReachable.has(nodeId)) return;
 
     const path = currentReachable.get(nodeId);
     currentReachable = null;
@@ -357,19 +825,24 @@
     showBanner('✈️ しゅっぱーつ！！');
     updateHUD();
 
+    if (onlineMode) {
+      pushStateToNetwork('plane_anim', { playerIndex: st.currentPlayerIndex, path });
+    }
+
     MAP.startPlaneAnimation(st.currentPlayerIndex, path, () => {
       const p = ENGINE.getCurrentPlayer();
       p.nodeId = nodeId;
       ENGINE.saveAuto();
+      pushStateToNetwork();
       handleArrival(nodeId);
     });
   }
 
-  // ================= CONVENIENCE ITEMS (MOMOTETSU-STYLE) =================
+  // ================= CONVENIENCE ITEMS =================
   function openItemModal() {
     const p = ENGINE.getCurrentPlayer();
     const st = ENGINE.getState();
-    if (!p || st.phase !== 'ready') return;
+    if (!p || !isMyTurn() || st.phase !== 'ready') return;
     AUDIO.playClick();
 
     const ownedItems = Object.entries(p.items).filter(([, c]) => c > 0);
@@ -414,6 +887,7 @@
         if (it.kind === 'dice') {
           ENGINE.useItem(p, id);
           ENGINE.addLog(`🚄 ${p.name}が「${it.name}」をつかった！`);
+          pushStateToNetwork();
           handleRollDice(it.diceCount);
         } else if (it.kind === 'warp') {
           openWarpCityModal(p);
@@ -421,6 +895,7 @@
           ENGINE.useItem(p, id);
           const node = BOARD.NODES[p.nodeId];
           runTreasureRouletteModal(p, node ? node.region : 'asia', () => {
+            pushStateToNetwork();
             updateHUD();
             if (ENGINE.getState().phase === 'finished') showVictoryModal();
           });
@@ -440,7 +915,7 @@
             <button class="btn btn-secondary warp-city-btn" data-cid="${c.id}" style="justify-content:flex-start;border-color:${isMission ? '#ef4444' : reg.color};background:${isMission ? '#fef2f2' : '#fff'};">
               <span>${reg.icon}</span>
               <div style="text-align:left;">
-                <div style="font-weight:900;">${c.name} ${isMission ? '📦おつかい!' : ''}</div>
+                <div style="font-weight:900;">${c.name} ${isMission ? '📦目的地!' : ''}</div>
                 <div style="font-size:11px;color:#64748b;">${reg.name}</div>
               </div>
             </button>
@@ -463,7 +938,8 @@
         AUDIO.playFly();
         player.nodeId = cid;
         ENGINE.addLog(`🛫 ${player.name}がひこうきワープで${BOARD.NODES[cid].name}へ移動！`);
-        MAP.focusNode(cid, 0.85);
+        pushStateToNetwork();
+        MAP.focusNode(cid, 0.8);
         handleArrival(cid);
       };
     });
@@ -478,11 +954,11 @@
     showBanner('');
     updateHUD();
 
-    // Step 1: Check if another player is on the EXACT same space -> Trade Event!
     const othersHere = st.players.filter(o => o.id !== p.id && o.nodeId === nodeId);
 
     const proceedToSpaceEffect = () => {
       if (ENGINE.getState().phase === 'finished') {
+        pushStateToNetwork();
         showVictoryModal();
         return;
       }
@@ -509,14 +985,35 @@
   function finishTurn() {
     updateHUD();
     if (ENGINE.getState().phase === 'finished') {
+      pushStateToNetwork();
       showVictoryModal();
       return;
     }
     ENGINE.nextTurn();
-    beginTurn();
+    if (onlineMode) {
+      const st = ENGINE.getState();
+      if (NET.isHost()) {
+        ENGINE.saveAuto();
+        NET.broadcast('turn_advance', { state: st });
+      } else {
+        NET.send('turn_advance', { state: st });
+      }
+      updateHUD();
+      if (isMyTurn()) {
+        beginTurn();
+      } else {
+        const cur = ENGINE.getCurrentPlayer();
+        if (cur) {
+          MAP.focusNode(cur.nodeId, 0.72);
+          showBanner(`✈️ ${cur.name}のターン！（見守り中…図鑑やペットは見られるよ）`);
+        }
+      }
+    } else {
+      beginTurn();
+    }
   }
 
-  // ================= FREE TRADE EVENT =================
+  // ================= FREE TRADE EVENT (LOCAL + ONLINE APPROVAL) =================
   function openTradeOfferPrompt(curPlayer, othersHere, onDone) {
     AUDIO.playFanfare();
     const buttons = othersHere.map(o => `
@@ -555,12 +1052,7 @@
     function renderTradeUI() {
       const renderCol = (player, partner, offer, side) => {
         const ownedIds = Object.keys(player.cards).filter(id => player.cards[id] > 0);
-        // Sort: cards partner does NOT own first!
-        ownedIds.sort((a, b) => {
-          const aNew = !partner.cards[a] ? 0 : 1;
-          const bNew = !partner.cards[b] ? 0 : 1;
-          return aNew - bNew;
-        });
+        ownedIds.sort((a, b) => (!partner.cards[a] ? 0 : 1) - (!partner.cards[b] ? 0 : 1));
 
         return `
           <div class="trade-col">
@@ -606,15 +1098,10 @@
 
       openModal({
         title: `🤝 自由トレード交渉：${pA.name} ⇄ ${pB.name}`,
-        bodyHtml: `
-          <div class="trade-cols">
-            ${renderCol(pA, pB, offerA, 'A')}
-            ${renderCol(pB, pA, offerB, 'B')}
-          </div>
-        `,
+        bodyHtml: `<div class="trade-cols">${renderCol(pA, pB, offerA, 'A')}${renderCol(pB, pA, offerB, 'B')}</div>`,
         footerHtml: `
           <button id="btn-trade-cancel" class="btn btn-secondary">やめる</button>
-          <button id="btn-trade-confirm" class="btn btn-green btn-lg">🤝 この条件で交換する！</button>
+          <button id="btn-trade-confirm" class="btn btn-green btn-lg">${onlineMode ? '📨 相手にオファーを送る！' : '🤝 この条件で交換する！'}</button>
         `
       });
 
@@ -628,12 +1115,10 @@
       document.querySelectorAll('.t-inc').forEach(btn => {
         btn.onclick = () => {
           AUDIO.playClick();
-          const side = btn.dataset.side;
-          const cid = btn.dataset.cid;
-          const pl = side === 'A' ? pA : pB;
-          const of = side === 'A' ? offerA : offerB;
-          if ((of.cards[cid] || 0) < (pl.cards[cid] || 0)) {
-            of.cards[cid] = (of.cards[cid] || 0) + 1;
+          const pl = btn.dataset.side === 'A' ? pA : pB;
+          const of = btn.dataset.side === 'A' ? offerA : offerB;
+          if ((of.cards[btn.dataset.cid] || 0) < (pl.cards[btn.dataset.cid] || 0)) {
+            of.cards[btn.dataset.cid] = (of.cards[btn.dataset.cid] || 0) + 1;
             renderTradeUI();
           }
         };
@@ -641,12 +1126,10 @@
       document.querySelectorAll('.t-dec').forEach(btn => {
         btn.onclick = () => {
           AUDIO.playClick();
-          const side = btn.dataset.side;
-          const cid = btn.dataset.cid;
-          const of = side === 'A' ? offerA : offerB;
-          if ((of.cards[cid] || 0) > 0) {
-            of.cards[cid]--;
-            if (of.cards[cid] <= 0) delete of.cards[cid];
+          const of = btn.dataset.side === 'A' ? offerA : offerB;
+          if ((of.cards[btn.dataset.cid] || 0) > 0) {
+            of.cards[btn.dataset.cid]--;
+            if (of.cards[btn.dataset.cid] <= 0) delete of.cards[btn.dataset.cid];
             renderTradeUI();
           }
         };
@@ -654,33 +1137,117 @@
 
       $('btn-trade-cancel').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
       $('btn-trade-confirm').onclick = () => {
-        const res = ENGINE.executeTrade(pA, pB, offerA, offerB);
-        if (!res.ok) return;
-        AUDIO.playFanfare();
-        updateHUD();
-        const extra = [...res.bonusesA, ...res.bonusesB].join('<br>');
-        openModal({
-          title: '🤝 交換せいりつ！！',
-          bodyHtml: `
-            <div style="text-align:center;padding:14px;">
-              <div style="font-size:44px;">✨🤝✨</div>
-              <p style="font-size:17px;font-weight:900;margin-top:8px;">${pA.name} と ${pB.name} の交換が成立したよ！</p>
-              ${extra ? `<div style="margin-top:10px;color:#b45309;font-weight:900;">${extra}</div>` : ''}
-            </div>
-          `,
-          footerHtml: `<button id="btn-trade-done" class="btn btn-primary btn-lg">つぎへ</button>`
-        });
-        $('btn-trade-done').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+        const finalizeTrade = () => {
+          const res = ENGINE.executeTrade(pA, pB, offerA, offerB);
+          if (!res.ok) return;
+          AUDIO.playFanfare();
+          pushStateToNetwork();
+          updateHUD();
+          const extra = [...res.bonusesA, ...res.bonusesB].join('<br>');
+          openModal({
+            title: '🤝 交換せいりつ！！',
+            bodyHtml: `
+              <div style="text-align:center;padding:14px;">
+                <div style="font-size:44px;">✨🤝✨</div>
+                <p style="font-size:17px;font-weight:900;margin-top:8px;">${pA.name} と ${pB.name} の交換が成立したよ！</p>
+                ${extra ? `<div style="margin-top:10px;color:#b45309;font-weight:900;">${extra}</div>` : ''}
+              </div>
+            `,
+            footerHtml: `<button id="btn-trade-done" class="btn btn-primary btn-lg">つぎへ</button>`
+          });
+          $('btn-trade-done').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+        };
+
+        if (!onlineMode) {
+          finalizeTrade();
+        } else {
+          // Send offer to partner's PC/tablet for approval!
+          const payload = {
+            fromPlayerId: pA.id, fromName: pA.name,
+            toPlayerId: pB.id, toName: pB.name,
+            offerA, offerB
+          };
+          if (NET.isHost()) {
+            const targetCid = Object.keys(seatMap).find(c => seatMap[c] === pB.id);
+            if (targetCid) NET.sendTo(targetCid, 'trade_offer', payload);
+          } else {
+            NET.send('trade_offer', payload);
+          }
+
+          pendingTradeOffer = (accepted) => {
+            if (accepted) finalizeTrade();
+            else {
+              AUDIO.playLose();
+              openModal({
+                title: '🤝 交換キャンセル',
+                bodyHtml: `<div style="text-align:center;padding:16px;font-weight:800;">${pB.name}は今回は交換を見送ったよ。</div>`,
+                footerHtml: `<button id="btn-tr-rej-ok" class="btn btn-primary">つぎへ</button>`
+              });
+              $('btn-tr-rej-ok').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+            }
+          };
+
+          openModal({
+            title: '📨 相手の返事を待っています…',
+            bodyHtml: `<div style="text-align:center;padding:20px;font-weight:800;">${pB.name}の画面に交換オファーを送ったよ！返事を待ってね…</div>`,
+            footerHtml: `<button id="btn-tr-abort" class="btn btn-secondary">取り消す</button>`
+          });
+          $('btn-tr-abort').onclick = () => { pendingTradeOffer = null; closeModal(); onDone(); };
+        }
       };
     }
 
     renderTradeUI();
   }
 
-  // ================= DOKAPON-STYLE TREASURE ROULETTE (YELLOW SPACE) =================
+  function showIncomingTradeOfferModal(payload) {
+    AUDIO.playFanfare();
+    const fmtOffer = (of) => {
+      const parts = [];
+      for (const [cid, qty] of Object.entries(of.cards || {})) {
+        if (qty > 0) parts.push(`${DATA.getCountry(cid)?.name || cid} ×${qty}`);
+      }
+      if (of.money > 0) parts.push(`💰 ${of.money.toLocaleString()}G`);
+      return parts.length ? parts.join('、') : 'なし';
+    };
+
+    openModal({
+      title: `🤝 ${payload.fromName}から交換オファーが届いたよ！`,
+      bodyHtml: `
+        <div style="padding:10px;font-size:15px;font-weight:800;">
+          <div style="background:#eff6ff;padding:12px;border-radius:12px;margin-bottom:10px;">
+            🎁 <strong>もらえるもの（${payload.fromName}から）：</strong><br>${fmtOffer(payload.offerA)}
+          </div>
+          <div style="background:#fef3c7;padding:12px;border-radius:12px;">
+            📤 <strong>わたしがあげるもの：</strong><br>${fmtOffer(payload.offerB)}
+          </div>
+        </div>
+      `,
+      footerHtml: `
+        <button id="btn-in-trade-no" class="btn btn-secondary">❌ ことわる</button>
+        <button id="btn-in-trade-yes" class="btn btn-green btn-lg">⭕ 交換する！</button>
+      `
+    });
+
+    const reply = (accepted) => {
+      AUDIO.playClick();
+      closeModal();
+      const resp = { toPlayerId: payload.fromPlayerId, accepted };
+      if (NET.isHost()) {
+        const targetCid = Object.keys(seatMap).find(c => seatMap[c] === payload.fromPlayerId);
+        if (targetCid) NET.sendTo(targetCid, 'trade_response', resp);
+      } else {
+        NET.send('trade_response', resp);
+      }
+    };
+    $('btn-in-trade-yes').onclick = () => reply(true);
+    $('btn-in-trade-no').onclick = () => reply(false);
+  }
+
+  // ================= DOKAPON-STYLE TREASURE ROULETTE =================
   function runTreasureRouletteModal(player, region, onDone) {
     const slots = ENGINE.buildTreasureRouletteSlots(region);
-    const winIdx = Math.floor(Math.random() * slots.length); // 100% luck, no timing skill!
+    const winIdx = Math.floor(Math.random() * slots.length);
 
     const gridHtml = slots.map((s, i) => {
       if (s.kind === 'country') {
@@ -692,15 +1259,14 @@
             <div class="slot-rarity" style="color:${rInfo.color};">${rInfo.stars}</div>
           </div>
         `;
-      } else {
-        return `
-          <div class="roulette-slot" id="rslot-${i}">
-            <div class="slot-emoji">${s.icon}</div>
-            <div class="slot-name">${s.name}</div>
-            <div class="slot-rarity" style="color:${s.color};">便利カード</div>
-          </div>
-        `;
       }
+      return `
+        <div class="roulette-slot" id="rslot-${i}">
+          <div class="slot-emoji">${s.icon}</div>
+          <div class="slot-name">${s.name}</div>
+          <div class="slot-rarity" style="color:${s.color};">便利カード</div>
+        </div>
+      `;
     }).join('');
 
     openModal({
@@ -713,7 +1279,6 @@
       footerHtml: `<button id="btn-roulette-ok" class="btn btn-primary btn-lg hidden">やったね！つぎへ</button>`
     });
 
-    // Animate roulette spin -> decelerate -> stop at winIdx
     let step = 0;
     const totalSteps = 24 + winIdx;
     function tick() {
@@ -748,6 +1313,7 @@
             </div>
           `;
         }
+        pushStateToNetwork();
         updateHUD();
         const okBtn = $('btn-roulette-ok');
         okBtn.classList.remove('hidden');
@@ -757,19 +1323,18 @@
 
       step++;
       const remain = totalSteps - step;
-      const delay = remain > 10 ? 70 : (remain > 4 ? 130 : 230);
-      setTimeout(tick, delay);
+      setTimeout(tick, remain > 10 ? 70 : (remain > 4 ? 130 : 230));
     }
     setTimeout(tick, 180);
   }
 
   // ================= BLUE / RED MONEY ROULETTE =================
   function handleRedSpace(player, onDone) {
-    // Auto-shield with Lucky Charm!
     if ((player.items.lucky_charm || 0) > 0) {
       ENGINE.useItem(player, 'lucky_charm');
       AUDIO.playCorrect();
       ENGINE.addLog(`🍀 ${player.name}のおまもりカードが発動！赤マスを防いだ！`);
+      pushStateToNetwork();
       openModal({
         title: '🍀 おまもりカード発動！',
         bodyHtml: `<div style="text-align:center;padding:16px;font-size:17px;font-weight:900;color:#15803d;">赤マスの出費をおまもりカードがピタッと防いでくれたよ！お金は減らないよ！</div>`,
@@ -783,9 +1348,7 @@
 
   function runMoneyRouletteModal(player, mode, onDone) {
     const isBlue = mode === 'blue';
-    const amounts = isBlue
-      ? [800, 1200, 1800, 2500, 3500, 5000]
-      : [500, 800, 1200, 1600, 2000, 2800];
+    const amounts = isBlue ? [800, 1200, 1800, 2500, 3500, 5000] : [500, 800, 1200, 1600, 2000, 2800];
     const winIdx = Math.floor(Math.random() * amounts.length);
 
     openModal({
@@ -833,6 +1396,7 @@
           $('money-result-msg').innerHTML = `<span style="color:#dc2626;">💦 ${amt.toLocaleString()}G 使ってしまった…</span>${capyNote}`;
           ENGINE.addLog(`❤️ ${player.name}が赤マスで -${amt.toLocaleString()}G`);
         }
+        pushStateToNetwork();
         updateHUD();
         const ok = $('btn-money-ok');
         ok.classList.remove('hidden');
@@ -846,9 +1410,10 @@
     setTimeout(tick, 160);
   }
 
-  // ================= RANDOM EVENTS (QUIZ / PET EGG / FESTIVAL) =================
+  // ================= RANDOM EVENTS =================
   function maybeTriggerRandomEvent(player) {
     if (ENGINE.getState().phase === 'finished') {
+      pushStateToNetwork();
       showVictoryModal();
       return;
     }
@@ -862,6 +1427,7 @@
       openQuizDifficultyModal(player, finishTurn);
     } else if (ev.kind === 'egg') {
       AUDIO.playHatch();
+      pushStateToNetwork();
       openModal({
         title: ev.title,
         bodyHtml: `
@@ -875,6 +1441,7 @@
       $('btn-egg-ok').onclick = () => { AUDIO.playClick(); closeModal(); finishTurn(); };
     } else {
       AUDIO.playFanfare();
+      pushStateToNetwork();
       openModal({
         title: ev.title,
         bodyHtml: `
@@ -943,7 +1510,6 @@
         AUDIO.playCorrect();
         hintBtn.disabled = true;
         hintBtn.textContent = '👓 2択にしたよ！';
-        // Eliminate 2 wrong options
         const wrongIndices = quiz.options.map((o, i) => o.correct ? -1 : i).filter(i => i >= 0);
         wrongIndices.sort(() => Math.random() - 0.5).slice(0, 2).forEach(wi => {
           const b = document.querySelector(`.quiz-opt-btn[data-idx="${wi}"]`);
@@ -990,6 +1556,7 @@
           `;
         }
 
+        pushStateToNetwork();
         updateHUD();
         const nextBtn = $('btn-quiz-next');
         nextBtn.classList.remove('hidden');
@@ -998,9 +1565,8 @@
     });
   }
 
-  // ================= CITY HUB (SHOP / ITEMS / LOTTERY / SOUVENIR & SELL) =================
+  // ================= CITY HUB =================
   function handleCityArrival(player, cityNode) {
-    // 1. Check Delivery Mission completion!
     if (player.mission && player.mission.targetCityId === cityNode.id) {
       const reward = player.mission.reward;
       const itemName = player.mission.itemName;
@@ -1009,6 +1575,7 @@
       player.mission = ENGINE.generateMission(cityNode.id);
       AUDIO.playFanfare();
       ENGINE.addLog(`📦 ${player.name}が${cityNode.name}へおつかい達成！+${reward.toLocaleString()}G！`);
+      pushStateToNetwork();
       updateHUD();
 
       openModal({
@@ -1016,12 +1583,8 @@
         bodyHtml: `
           <div style="text-align:center;padding:14px;">
             <div style="font-size:48px;">🎊📦✈️</div>
-            <p style="font-size:18px;font-weight:900;margin-top:8px;">
-              ${cityNode.name}に「${itemName}」を届けたよ！
-            </p>
-            <div style="font-size:24px;font-weight:900;color:#d97706;margin:10px 0;">
-              賞金 ＋${reward.toLocaleString()} G！！
-            </div>
+            <p style="font-size:18px;font-weight:900;margin-top:8px;">${cityNode.name}に「${itemName}」を届けたよ！</p>
+            <div style="font-size:24px;font-weight:900;color:#d97706;margin:10px 0;">賞金 ＋${reward.toLocaleString()} G！！</div>
             <div style="background:#eff6ff;padding:10px;border-radius:12px;font-size:14px;font-weight:800;color:#1d4ed8;">
               次のおつかい：${player.mission.targetCityName}へ「${player.mission.itemName}」を届けよう（${player.mission.reward.toLocaleString()}G）
             </div>
@@ -1042,7 +1605,7 @@
 
   function openCityHubModal(player, cityNode) {
     const shop = ENGINE.generateCityShop(cityNode, player);
-    let activeTab = 'cards'; // cards | items | lottery | trade
+    let activeTab = 'cards';
     let lotteryBusy = false;
 
     function renderCity() {
@@ -1063,7 +1626,6 @@
               ${unownedInRegion.length === 0 ? 'エリア制覇済！' : `${shop.unownedPackPrice.toLocaleString()}G で買う`}
             </button>
           </div>
-
           <div class="shop-grid">
             ${shop.featured.map(c => renderShopCountryCard(c, player)).join('')}
             ${shop.showcase ? renderShopCountryCard(shop.showcase, player, true) : ''}
@@ -1181,22 +1743,10 @@
       });
 
       document.querySelectorAll('.tab-btn').forEach(b => {
-        b.onclick = () => {
-          if (lotteryBusy) return;
-          AUDIO.playClick();
-          activeTab = b.dataset.tab;
-          renderCity();
-        };
+        b.onclick = () => { if (!lotteryBusy) { AUDIO.playClick(); activeTab = b.dataset.tab; renderCity(); } };
       });
+      $('btn-city-leave').onclick = () => { if (!lotteryBusy) { AUDIO.playClick(); closeModal(); finishTurn(); } };
 
-      $('btn-city-leave').onclick = () => {
-        if (lotteryBusy) return;
-        AUDIO.playClick();
-        closeModal();
-        finishTurn();
-      };
-
-      // Wire Card Purchases
       const packBtn = $('btn-buy-unowned-pack');
       if (packBtn) {
         packBtn.onclick = () => {
@@ -1208,6 +1758,7 @@
           const res = ENGINE.giveCountryCard(player, picked.id);
           AUDIO.playFanfare();
           ENGINE.addLog(`✨ ${player.name}が未所持確定パックで「${picked.name}」をGET！`);
+          pushStateToNetwork();
           updateHUD();
           if (res.won) { closeModal(); showVictoryModal(); return; }
           showQuickCardPopup(picked.id, res.bonuses, () => renderCity());
@@ -1224,13 +1775,13 @@
           const res = ENGINE.giveCountryCard(player, cid);
           AUDIO.playCoin();
           ENGINE.addLog(`🛍️ ${player.name}が${cityNode.name}で「${c.name}」を購入！`);
+          pushStateToNetwork();
           updateHUD();
           if (res.won) { closeModal(); showVictoryModal(); return; }
           showQuickCardPopup(cid, res.bonuses, () => renderCity());
         };
       });
 
-      // Wire Item Purchases
       document.querySelectorAll('.buy-item-btn').forEach(btn => {
         btn.onclick = () => {
           const it = IP.ITEMS[btn.dataset.id];
@@ -1239,12 +1790,12 @@
           ENGINE.giveItem(player, it.id, 1);
           AUDIO.playCoin();
           ENGINE.addLog(`🚄 ${player.name}が「${it.name}」を購入！`);
+          pushStateToNetwork();
           updateHUD();
           renderCity();
         };
       });
 
-      // Wire Lottery
       const lotBtn = $('btn-draw-lottery');
       if (lotBtn) {
         lotBtn.onclick = () => {
@@ -1276,6 +1827,7 @@
               }
               drum.innerHTML = `<span style="color:${result.color};font-size:22px;">${result.msg}</span>`;
               lotteryBusy = false;
+              pushStateToNetwork();
               updateHUD();
               setTimeout(() => renderCity(), 1400);
             }
@@ -1283,19 +1835,17 @@
         };
       }
 
-      // Wire Souvenirs & Dupe selling
       const buySouv = $('btn-buy-souvenir');
       if (buySouv) {
         buySouv.onclick = () => {
           if (player.souvenirs.length >= 5 || player.money < cityNode.souvenir.price) return;
           player.money -= cityNode.souvenir.price;
           player.souvenirs.push({
-            originCityId: cityNode.id,
-            name: cityNode.souvenir.name,
-            icon: cityNode.souvenir.icon,
-            buyPrice: cityNode.souvenir.price
+            originCityId: cityNode.id, name: cityNode.souvenir.name,
+            icon: cityNode.souvenir.icon, buyPrice: cityNode.souvenir.price
           });
           AUDIO.playCoin();
+          pushStateToNetwork();
           updateHUD();
           renderCity();
         };
@@ -1310,6 +1860,7 @@
           player.money += sellP;
           AUDIO.playCoin();
           ENGINE.addLog(`🎁 ${player.name}がおみやげ「${s.name}」を${sellP.toLocaleString()}Gで売却！`);
+          pushStateToNetwork();
           updateHUD();
           renderCity();
         };
@@ -1319,10 +1870,10 @@
           const cid = btn.dataset.cid;
           if ((player.cards[cid] || 0) < 2) return;
           const c = DATA.getCountry(cid);
-          const sellP = DATA.getRarityInfo(c.rarity).sell;
           player.cards[cid]--;
-          player.money += sellP;
+          player.money += DATA.getRarityInfo(c.rarity).sell;
           AUDIO.playCoin();
+          pushStateToNetwork();
           updateHUD();
           renderCity();
         };
@@ -1366,7 +1917,7 @@
     $('btn-card-pop-ok').onclick = () => { AUDIO.playClick(); onBack(); };
   }
 
-  // ================= COUNTRY DETAIL CARD HTML =================
+  // ================= COUNTRY DETAIL CARD =================
   function renderCountryDetailCardHtml(countryId) {
     const c = DATA.getCountry(countryId);
     if (!c) return '';
@@ -1376,9 +1927,7 @@
       <div class="country-detail-card" style="border-color:${rInfo.border};background:${rInfo.bg};">
         <div class="country-detail-visual">
           <img src="${BALL.getBallDataURL(c.id, 148, 'happy')}" alt="${c.name}" />
-          <div>
-            <span class="rarity-badge" style="background:${rInfo.color};color:#fff;">${rInfo.label}</span>
-          </div>
+          <div><span class="rarity-badge" style="background:${rInfo.color};color:#fff;">${rInfo.label}</span></div>
         </div>
         <div class="country-detail-info">
           <div class="country-detail-name">
@@ -1400,9 +1949,10 @@
   // ================= 193-COUNTRY DEX MODAL =================
   function openDexModal() {
     const st = ENGINE.getState();
-    let selPlayerIdx = st.currentPlayerIndex;
+    const myIdx = st.players.findIndex(p => p.id === (getMyPlayer()?.id));
+    let selPlayerIdx = myIdx >= 0 ? myIdx : st.currentPlayerIndex;
     let selRegion = 'all';
-    let selFilter = 'all'; // all | owned | unowned
+    let selFilter = 'all';
 
     function renderDex() {
       const p = st.players[selPlayerIdx];
@@ -1488,7 +2038,7 @@
 
   // ================= PETS MODAL =================
   function openPetsModal() {
-    const p = ENGINE.getCurrentPlayer();
+    const p = getMyPlayer();
     const eggsHtml = p.eggs.length > 0 ? `
       <div style="background:#fef9c3;border:2px solid #facc15;border-radius:14px;padding:10px 14px;margin-bottom:14px;display:flex;align-items:center;gap:12px;">
         <img src="${PETR.getPetDataURL('egg', 72)}" style="width:54px;height:54px;" />
@@ -1525,7 +2075,7 @@
   }
 
   // ================= SAVE / LOAD MODAL =================
-  function openSaveLoadModal(fromTitle = false) {
+  function openSaveLoadModal(fromTitle = false, onLoadCustom = null) {
     function renderSlots() {
       const slots = [1, 2, 3].map(num => {
         const sum = ENGINE.getSlotSummary(num);
@@ -1567,20 +2117,16 @@
 
       $('btn-sl-close').onclick = () => { AUDIO.playClick(); closeModal(); };
       document.querySelectorAll('.slot-save').forEach(b => {
-        b.onclick = () => {
-          AUDIO.playCorrect();
-          ENGINE.saveSlot(Number(b.dataset.n));
-          renderSlots();
-        };
+        b.onclick = () => { AUDIO.playCorrect(); ENGINE.saveSlot(Number(b.dataset.n)); renderSlots(); };
       });
       document.querySelectorAll('.slot-load').forEach(b => {
         b.onclick = () => {
           const s = ENGINE.loadSlot(Number(b.dataset.n));
           if (!s) return;
           AUDIO.playFanfare();
-          ENGINE.setState(s);
           closeModal();
-          enterGameScreen(true);
+          if (onLoadCustom) onLoadCustom(s);
+          else { ENGINE.setState(s); enterGameScreen(true); }
         };
       });
 
@@ -1604,15 +2150,12 @@
             try {
               const parsed = JSON.parse(reader.result);
               if (parsed && parsed.players) {
-                ENGINE.setState(parsed);
-                ENGINE.saveAuto();
                 AUDIO.playFanfare();
                 closeModal();
-                enterGameScreen(true);
+                if (onLoadCustom) onLoadCustom(parsed);
+                else { ENGINE.setState(parsed); ENGINE.saveAuto(); enterGameScreen(true); }
               }
-            } catch {
-              alert('セーブファイルの読み込みに失敗しました。');
-            }
+            } catch { alert('セーブファイルの読み込みに失敗しました。'); }
           };
           reader.readAsText(file);
         };
@@ -1621,12 +2164,11 @@
     renderSlots();
   }
 
-  // ================= VICTORY MODAL (193 COUNTRIES COMPLETE!) =================
+  // ================= VICTORY MODAL =================
   function showVictoryModal() {
     AUDIO.playFanfare();
     const st = ENGINE.getState();
     const winner = st.players.find(p => p.id === st.winnerId) || st.players[0];
-
     const rankings = [...st.players].sort((a, b) => ENGINE.getUniqueCardCount(b) - ENGINE.getUniqueCardCount(a));
 
     openModal({
@@ -1634,9 +2176,7 @@
       bodyHtml: `
         <div style="text-align:center;padding:10px;">
           <img src="${BALL.getBallDataURL(winner.avatarId, 140, 'happy')}" style="width:128px;height:128px;" />
-          <div style="font-size:26px;font-weight:900;color:#d97706;margin-top:6px;">
-            👑 ${winner.name} が完全制覇！！
-          </div>
+          <div style="font-size:26px;font-weight:900;color:#d97706;margin-top:6px;">👑 ${winner.name} が完全制覇！！</div>
           <p style="font-weight:800;color:#475569;margin:8px 0 16px;">
             ${st.turn}ターン目の大冒険の末、世界の国カード全${DATA.TOTAL_COUNTRIES}種類をコンプリートしました！
           </p>
@@ -1661,6 +2201,5 @@
     };
   }
 
-  // Boot!
   window.addEventListener('DOMContentLoaded', initTitleScreen);
 })();
