@@ -24,9 +24,14 @@ const BOARD = window.WC_BOARD;
 const IP = window.WC_ITEMS_PETS;
 const ENGINE = window.WC_ENGINE;
 
-assert.strictEqual(BOARD.CITIES.length, 48, 'Must have 48 major world cities');
+assert.strictEqual(BOARD.CITIES.length, 52, 'Must have 52 major world cities');
 assert(BOARD.NODE_LIST.length >= 400, `Expected 400+ spaces, got ${BOARD.NODE_LIST.length}`);
-console.log(`Board verified: ${BOARD.CITIES.length} cities, ${BOARD.NODE_LIST.length} total spaces!`);
+for (const e of BOARD.EDGES) {
+  const a = BOARD.NODES[e.from], b = BOARD.NODES[e.to];
+  const isOrtho = (a.x === b.x) || (a.y === b.y);
+  assert(isOrtho, `Edge ${e.from}->${e.to} is not orthogonal!`);
+}
+console.log(`Board verified: ${BOARD.CITIES.length} cities, ${BOARD.NODE_LIST.length} total spaces, 100% orthogonal!`);
 
 // 1. Verify 193 countries
 assert.strictEqual(DATA.TOTAL_COUNTRIES, 193, 'Must have exactly 193 UN member countries');
