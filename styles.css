@@ -986,3 +986,90 @@ body {
 @media (max-width: 680px) {
   .online-grid { grid-template-columns: 1fr; }
 }
+
+/* ================= SPINNING DICE ANIMATION OVERLAY ================= */
+.dice-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(2px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  z-index: 40;
+  pointer-events: none;
+}
+
+.dice-row {
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.dice-cube {
+  width: 92px;
+  height: 92px;
+  background: linear-gradient(145deg, #ffffff 0%, #f1f5f9 100%);
+  border: 4px solid #1e293b;
+  border-radius: 20px;
+  box-shadow: 0 10px 0 #94a3b8, 0 18px 28px rgba(15, 23, 42, 0.45);
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  padding: 12px;
+  place-items: center;
+  transition: transform 0.16s ease-out;
+}
+
+.dice-cube.rolling {
+  animation: diceSpinBounce 0.24s infinite linear;
+}
+
+.dice-cube.landed {
+  border-color: #f59e0b;
+  box-shadow: 0 8px 0 #d97706, 0 0 28px rgba(250, 204, 21, 0.8);
+  animation: diceLandPop 0.28s ease-out;
+}
+
+.dice-pip {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #1e293b;
+  opacity: 0;
+}
+.dice-pip.on { opacity: 1; }
+.dice-pip.red {
+  width: 22px;
+  height: 22px;
+  background: #dc2626;
+}
+
+.dice-total-badge {
+  background: linear-gradient(180deg, #fbbf24, #d97706);
+  color: #ffffff;
+  font-size: 26px;
+  font-weight: 900;
+  padding: 10px 28px;
+  border-radius: 999px;
+  border: 4px solid #ffffff;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.35);
+  animation: diceLandPop 0.3s ease-out;
+}
+
+@keyframes diceSpinBounce {
+  0%   { transform: translateY(0) rotate(0deg) scale(1); }
+  25%  { transform: translateY(-14px) rotate(90deg) scale(1.06); }
+  50%  { transform: translateY(0) rotate(180deg) scale(0.96); }
+  75%  { transform: translateY(-10px) rotate(270deg) scale(1.05); }
+  100% { transform: translateY(0) rotate(360deg) scale(1); }
+}
+
+@keyframes diceLandPop {
+  0%   { transform: scale(1.28); }
+  60%  { transform: scale(0.94); }
+  100% { transform: scale(1); }
+}

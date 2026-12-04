@@ -942,6 +942,26 @@
   }
 
   // ================= DICE & MOVEMENT =================
+  const DICE_PIPS = {
+    1: [4],
+    2: [0, 8],
+    3: [0, 4, 8],
+    4: [0, 2, 6, 8],
+    5: [0, 2, 4, 6, 8],
+    6: [0, 2, 3, 5, 6, 8]
+  };
+
+  function renderDieFaceHtml(val, extraClass = '') {
+    const active = DICE_PIPS[val] || DICE_PIPS[1];
+    let pips = '';
+    for (let i = 0; i < 9; i++) {
+      const on = active.includes(i);
+      const isRedOne = val === 1 && i === 4;
+      pips += `<span class="dice-pip ${on ? 'on' : ''} ${isRedOne ? 'red' : ''}"></span>`;
+    }
+    return `<div class="dice-cube ${extraClass}">${pips}</div>`;
+  }
+
   function handleRollDice(baseDiceCount) {
     const st = ENGINE.getState();
     const p = ENGINE.getCurrentPlayer();
@@ -949,18 +969,63 @@
 
     const diceCount = baseDiceCount + (st.extraDiceThisTurn || 0);
     st.extraDiceThisTurn = 0;
-    AUDIO.playDice();
+    st.phase = 'rolling';
+    updateHUD();
+    showBanner('🎲 サイコロがまわっているよ…！');
 
     const { rolls, sum } = ENGINE.rollDice(diceCount);
-    const paths = BOARD.findReachablePaths(p.nodeId, sum);
-    currentReachable = paths;
-    st.phase = 'choosing_move';
-    MAP.setReachable(paths);
-    updateHUD();
+    const overlay = $('dice-overlay');
+    overlay.classList.remove('hidden');
 
-    const diceStr = rolls.map(r => `[${r}]`).join(' + ');
-    showBanner(`🎲 ${diceStr} ＝ ${sum}マス進む！光っているマスをクリックしてね！`);
-    MAP.focusNode(p.nodeId, 0.56);
+    const landed = new Array(diceCount).fill(false);
+    let tickCount = 0;
+    const stopBase = 12; // ~780ms before first die lands
+
+    const iv = setInterval(() => {
+      tickCount++;
+      let allDone = true;
+      let rowHtml = '';
+
+      for (let i = 0; i < diceCount; i++) {
+        const stopAt = stopBase + i * 5;
+        if (!landed[i] && tickCount >= stopAt) {
+          landed[i] = true;
+          AUDIO.playDice();
+        }
+        if (landed[i]) {
+          rowHtml += renderDieFaceHtml(rolls[i], 'landed');
+        } else {
+          allDone = false;
+          const randFace = 1 + Math.floor(Math.random() * 6);
+          rowHtml += renderDieFaceHtml(randFace, 'rolling');
+        }
+      }
+
+      if (!allDone) {
+        AUDIO.playTick();
+        overlay.innerHTML = `<div class="dice-row">${rowHtml}</div>`;
+      } else {
+        clearInterval(iv);
+        AUDIO.playCorrect();
+        overlay.innerHTML = `
+          <div class="dice-row">${rowHtml}</div>
+          <div class="dice-total-badge">🎉 ${sum}マス進む！！</div>
+        `;
+
+        setTimeout(() => {
+          overlay.classList.add('hidden');
+          const paths = BOARD.findReachablePaths(p.nodeId, sum);
+          currentReachable = paths;
+          st.phase = 'choosing_move';
+          MAP.setReachable(paths);
+          updateHUD();
+
+          const diceStr = rolls.map(r => `[${r}]`).join(' + ');
+          showBanner(`🎲 ${diceStr} ＝ ${sum}マス進む！光っているマスをクリックしてね！`);
+          MAP.focusNode(p.nodeId, 0.56);
+        }, 780);
+      }
+    }, 65);
   }
 
   function handleMapNodeClick(nodeId) {
