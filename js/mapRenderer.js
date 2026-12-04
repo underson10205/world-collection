@@ -444,6 +444,11 @@ window.WC_MAP = (() => {
       ctx.fillText(l.name, l.xy[0], l.xy[1]);
     }
 
+    // 4.5. Famous World Landmark Illustrations (Tokyo Tower/Fuji, Sahara, Uluru, Eiffel, Pyramids, etc.!)
+    if (window.WC_LANDMARKS) {
+      window.WC_LANDMARKS.drawAll(ctx);
+    }
+
     // 5. Momotetsu-style Flight Track Lines (solid dark rim + bright sky-rail center!)
     for (const e of BOARD.EDGES) {
       const a = BOARD.NODES[e.from];

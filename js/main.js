@@ -241,6 +241,12 @@
         }
         return;
       }
+
+      if (type === 'global_event') {
+        if (NET.isHost()) NET.broadcast('global_event', payload, fromCid);
+        showGlobalEventBroadcastModal(payload);
+        return;
+      }
     });
   }
 
@@ -670,10 +676,15 @@
     $('btn-open-dex').onclick = () => { AUDIO.playClick(); openDexModal(); };
     $('btn-open-pets').onclick = () => { AUDIO.playClick(); openPetsModal(); };
     $('btn-open-save').onclick = () => { AUDIO.playClick(); openSaveLoadModal(false); };
+    $('btn-toggle-bgm').onclick = () => {
+      const m = AUDIO.toggleBGM();
+      $('btn-toggle-bgm').textContent = m ? '🔕' : '🎵';
+    };
     $('btn-toggle-mute').onclick = () => {
       const m = AUDIO.toggleMute();
       $('btn-toggle-mute').textContent = m ? '🔇' : '🔊';
     };
+    AUDIO.startBGM();
   }
 
   // ================= HUD UPDATE =================
@@ -738,30 +749,168 @@
     }
   }
 
+  // ================= GLOBAL TURN EVENTS (ECONOMY / SANTA / SPACE / CO-OP QUIZ) =================
+  function playGlobalSound(sound) {
+    if (sound === 'santa') AUDIO.playSanta();
+    else if (sound === 'space') AUDIO.playSpace();
+    else if (sound === 'fanfare') AUDIO.playFanfare();
+    else if (sound === 'coin') AUDIO.playCoin();
+    else AUDIO.playNewsJingle();
+  }
+
+  function showGlobalEventBroadcastModal(payload, onDone = null) {
+    playGlobalSound(payload.sound);
+    openModal({
+      title: `${payload.badge}`,
+      bodyHtml: `
+        <div style="text-align:center;padding:12px;background:${payload.bg};border:3px solid ${payload.color};border-radius:16px;">
+          <div style="font-size:52px;margin-bottom:6px;">${payload.icon}</div>
+          <div style="font-size:20px;font-weight:900;color:${payload.color};margin-bottom:8px;">${payload.title}</div>
+          <p style="font-size:15px;font-weight:700;color:#1e293b;line-height:1.5;">${payload.desc}</p>
+          <div style="margin-top:12px;padding:10px;background:#fff;border-radius:12px;font-weight:900;font-size:15px;color:${payload.color};">
+            ${payload.resultHtml}
+          </div>
+        </div>
+      `,
+      footerHtml: `<button id="btn-gev-ok" class="btn btn-primary btn-lg">わかった！</button>`,
+      closable: !onDone
+    });
+    $('btn-gev-ok').onclick = () => {
+      AUDIO.playClick();
+      closeModal();
+      if (onDone) onDone();
+    };
+  }
+
+  function openCoopQuizModal(ev, onDone) {
+    AUDIO.playNewsJingle();
+    const quiz = ENGINE.generateQuiz('normal');
+    const flagHtml = quiz.showFlagCountryId
+      ? `<div style="text-align:center;margin-bottom:10px;"><img src="${BALL.getBallDataURL(quiz.showFlagCountryId, 120)}" style="width:108px;height:108px;" /></div>`
+      : '';
+
+    openModal({
+      title: `${ev.badge} — ${ev.title}`,
+      bodyHtml: `
+        <div style="background:#f0f9ff;border:2px solid #38bdf8;border-radius:12px;padding:10px;margin-bottom:10px;font-size:13px;font-weight:800;color:#0369a1;text-align:center;">
+          ${ev.desc}
+        </div>
+        ${flagHtml}
+        <div style="text-align:center;font-size:18px;font-weight:900;margin-bottom:8px;">${quiz.question}</div>
+        <div class="quiz-options">
+          ${quiz.options.map((opt, idx) => `<button class="quiz-opt-btn coop-q-opt" data-idx="${idx}">${opt.label}</button>`).join('')}
+        </div>
+        <div id="coop-quiz-feedback" style="margin-top:12px;"></div>
+      `,
+      footerHtml: `<button id="btn-coop-q-ok" class="btn btn-primary btn-lg hidden">つぎへ</button>`
+    });
+
+    let answered = false;
+    document.querySelectorAll('.coop-q-opt').forEach(btn => {
+      btn.onclick = () => {
+        if (answered) return;
+        answered = true;
+        const idx = Number(btn.dataset.idx);
+        const picked = quiz.options[idx];
+        const st = ENGINE.getState();
+
+        document.querySelectorAll('.coop-q-opt').forEach((b, i) => {
+          b.disabled = true;
+          if (quiz.options[i].correct) b.classList.add('correct');
+          else if (i === idx) b.classList.add('wrong');
+        });
+
+        let resultHtml = '';
+        if (picked.correct) {
+          AUDIO.playFanfare();
+          for (const pl of st.players) {
+            pl.money += 3500;
+            ENGINE.giveItem(pl, 'hint_glasses', 1);
+          }
+          resultHtml = '🎉 みんなで協力クイズ大成功！全員に ＋3,500G ＆ 👓ヒントめがね！';
+          ENGINE.addLog(`🎓 ${resultHtml}`);
+          $('coop-quiz-feedback').innerHTML = `
+            <div style="text-align:center;color:#15803d;font-size:17px;font-weight:900;">${resultHtml}</div>
+            <div class="trivia-box">💡 ${quiz.target.name}（首都：${quiz.target.capital}）… ${quiz.target.trivia}</div>
+          `;
+        } else {
+          AUDIO.playWrong();
+          resultHtml = `❌ おしい！正解は「${quiz.options.find(o => o.correct).label}」だったよ！`;
+          ENGINE.addLog(`🎓 協力クイズ：${resultHtml}`);
+          $('coop-quiz-feedback').innerHTML = `
+            <div style="text-align:center;color:#dc2626;font-size:16px;font-weight:900;">${resultHtml}</div>
+            <div class="trivia-box">💡 ${quiz.target.name}（首都：${quiz.target.capital}）… ${quiz.target.trivia}</div>
+          `;
+        }
+
+        pushStateToNetwork('global_event', {
+          badge: ev.badge, icon: ev.icon, color: ev.color, bg: ev.bg,
+          title: ev.title, desc: `問題：${quiz.question}`,
+          resultHtml, sound: picked.correct ? 'fanfare' : 'news'
+        });
+        updateHUD();
+        const ok = $('btn-coop-q-ok');
+        ok.classList.remove('hidden');
+        ok.onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
+      };
+    });
+  }
+
   // ================= TURN FLOW =================
   function beginTurn() {
     if (!isMyTurn()) return;
+    const st = ENGINE.getState();
     const p = ENGINE.getCurrentPlayer();
     if (!p) return;
 
-    MAP.focusNode(p.nodeId, 0.78);
-    const events = ENGINE.processTurnStart();
-    pushStateToNetwork();
-    updateHUD();
+    const proceedPersonalTurn = () => {
+      MAP.focusNode(p.nodeId, 0.78);
+      const events = ENGINE.processTurnStart();
+      pushStateToNetwork();
+      updateHUD();
 
-    if (events.length > 0) {
-      showTurnStartEventsModal(events, () => {
-        if (ENGINE.getState().phase === 'finished') {
-          pushStateToNetwork();
-          showVictoryModal();
-        } else {
-          updateHUD();
-          showBanner(`🎯 あなたのターン（${p.name}）！サイコロをふろう！`);
+      if (events.length > 0) {
+        showTurnStartEventsModal(events, () => {
+          if (ENGINE.getState().phase === 'finished') {
+            pushStateToNetwork();
+            showVictoryModal();
+          } else {
+            updateHUD();
+            showBanner(`🎯 あなたのターン（${p.name}）！サイコロをふろう！`);
+          }
+        });
+      } else {
+        showBanner(`🎯 ${p.name}のターン！サイコロをふろう！`);
+      }
+    };
+
+    // Roll a Global World Event at the start of each new round (turn >= 2, player 0)
+    if (window.WC_WORLD_EVENTS && st.currentPlayerIndex === 0 && st.turn >= 2 && st.lastGlobalEventTurn !== st.turn) {
+      st.lastGlobalEventTurn = st.turn;
+      const gev = window.WC_WORLD_EVENTS.rollGlobalEvent(0.45);
+      if (gev) {
+        if (gev.isCoopQuiz) {
+          openCoopQuizModal(gev, proceedPersonalTurn);
+          return;
         }
-      });
-    } else {
-      showBanner(`🎯 ${p.name}のターン！サイコロをふろう！`);
+        const resultHtml = gev.apply(st, ENGINE);
+        ENGINE.addLog(`${gev.icon} 【ワールドニュース】${gev.title}`);
+        const payload = {
+          badge: gev.badge, icon: gev.icon, color: gev.color, bg: gev.bg,
+          title: gev.title, desc: gev.desc, resultHtml, sound: gev.sound
+        };
+        pushStateToNetwork('global_event', payload);
+        updateHUD();
+        if (st.phase === 'finished') {
+          showVictoryModal();
+          return;
+        }
+        showGlobalEventBroadcastModal(payload, proceedPersonalTurn);
+        return;
+      }
     }
+
+    proceedPersonalTurn();
   }
 
   function showTurnStartEventsModal(events, onDone) {
