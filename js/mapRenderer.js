@@ -45,9 +45,10 @@ window.WC_MAP = (() => {
         y: e.clientY - rect.top,
         camX: cam.x,
         camY: cam.y,
-        moved: false
+        moved: false,
+        pointerType: e.pointerType || 'mouse'
       };
-      canvas.setPointerCapture(e.pointerId);
+      try { canvas.setPointerCapture(e.pointerId); } catch {}
     });
 
     canvas.addEventListener('pointermove', (e) => {
@@ -58,14 +59,19 @@ window.WC_MAP = (() => {
       if (isDragging) {
         const dx = sx - dragStart.x;
         const dy = sy - dragStart.y;
-        if (Math.hypot(dx, dy) > 6) dragStart.moved = true;
-        cam.x = clamp(dragStart.camX - dx / cam.zoom, 100, BOARD.MAP_W - 100);
-        cam.y = clamp(dragStart.camY - dy / cam.zoom, 80, BOARD.MAP_H - 80);
-        cam.targetX = cam.x;
-        cam.targetY = cam.y;
+        const thresh = dragStart.pointerType === 'touch' ? 24 : 9;
+        if (!dragStart.moved && Math.hypot(dx, dy) > thresh) {
+          dragStart.moved = true;
+        }
+        if (dragStart.moved) {
+          cam.x = clamp(dragStart.camX - dx / cam.zoom, 100, BOARD.MAP_W - 100);
+          cam.y = clamp(dragStart.camY - dy / cam.zoom, 80, BOARD.MAP_H - 80);
+          cam.targetX = cam.x;
+          cam.targetY = cam.y;
+        }
       } else {
         const wp = screenToWorld(sx, sy);
-        hoverNodeId = findNodeAt(wp.x, wp.y);
+        hoverNodeId = findNodeAt(wp.x, wp.y, false);
         canvas.style.cursor = (hoverNodeId && reachableMap && reachableMap.has(hoverNodeId)) ? 'pointer' : 'grab';
       }
     });
@@ -73,12 +79,18 @@ window.WC_MAP = (() => {
     canvas.addEventListener('pointerup', (e) => {
       if (!isDragging) return;
       isDragging = false;
+      try { canvas.releasePointerCapture(e.pointerId); } catch {}
       if (!dragStart.moved) {
         const rect = canvas.getBoundingClientRect();
+        const isTouch = (e.pointerType || dragStart.pointerType) === 'touch';
         const wp = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
-        const nid = findNodeAt(wp.x, wp.y);
+        const nid = findNodeAt(wp.x, wp.y, isTouch);
         if (nid && onNodeClick) onNodeClick(nid);
       }
+    });
+
+    canvas.addEventListener('pointercancel', () => {
+      isDragging = false;
     });
 
     canvas.addEventListener('wheel', (e) => {
@@ -107,12 +119,31 @@ window.WC_MAP = (() => {
     };
   }
 
-  function findNodeAt(wx, wy) {
+  function findNodeAt(wx, wy, isTouch = false) {
+    // When choosing a destination space, prioritize reachable glowing nodes with a generous finger-sized radius!
+    if (reachableMap && reachableMap.size > 0) {
+      const screenPad = isTouch ? 48 : 30;
+      const worldRadius = Math.max(36, screenPad / cam.zoom);
+      let bestReach = null;
+      let bestD = worldRadius;
+      for (const nid of reachableMap.keys()) {
+        const n = BOARD.NODES[nid];
+        if (!n) continue;
+        const d = Math.hypot(n.x - wx, n.y - wy);
+        if (d < bestD) {
+          bestD = d;
+          bestReach = nid;
+        }
+      }
+      if (bestReach) return bestReach;
+    }
+
+    const baseR = isTouch ? Math.max(34, 34 / cam.zoom) : 32;
     let best = null;
-    let bestD = 32;
+    let bestD = baseR;
     for (const n of BOARD.NODE_LIST) {
       const d = Math.hypot(n.x - wx, n.y - wy);
-      const r = n.type === 'city' ? 32 : 22;
+      const r = n.type === 'city' ? Math.max(32, baseR) : Math.max(24, baseR * 0.85);
       if (d < r && d < bestD) {
         bestD = d;
         best = n.id;

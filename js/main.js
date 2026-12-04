@@ -32,6 +32,7 @@
   let rafId = null;
   let lastFrame = 0;
   let mapInitialized = false;
+  let lastStartedTurnKey = '';
 
   const $ = (id) => document.getElementById(id);
 
@@ -175,6 +176,7 @@
 
       // ---- IN-GAME SYNC MESSAGES ----
       if (type === 'sync_state') {
+        const prevTurnKey = `${ENGINE.getState()?.turn}:${ENGINE.getState()?.currentPlayerIndex}`;
         ENGINE.setState(payload.state);
         if (NET.isHost()) {
           ENGINE.saveAuto();
@@ -183,6 +185,11 @@
         updateHUD();
         if (payload.state.phase === 'finished') {
           showVictoryModal();
+        } else if (isMyTurn() && payload.state.phase === 'turn_start') {
+          const newTurnKey = `${payload.state.turn}:${payload.state.currentPlayerIndex}`;
+          if (newTurnKey !== lastStartedTurnKey || newTurnKey !== prevTurnKey) {
+            beginTurn();
+          }
         }
         return;
       }
@@ -244,7 +251,14 @@
 
       if (type === 'global_event') {
         if (NET.isHost()) NET.broadcast('global_event', payload, fromCid);
-        showGlobalEventBroadcastModal(payload);
+        // Never overwrite an active interactive modal (prevents quiz/turn deadlocks!)
+        const modalOpen = !$('modal-backdrop').classList.contains('hidden');
+        if (modalOpen) {
+          playGlobalSound(payload.sound);
+          showBanner(`${payload.icon} ${payload.title}`);
+        } else {
+          showGlobalEventBroadcastModal(payload);
+        }
         return;
       }
     });
@@ -684,6 +698,23 @@
       const m = AUDIO.toggleMute();
       $('btn-toggle-mute').textContent = m ? '🔇' : '🔊';
     };
+    const roomPill = $('hud-room-pill');
+    if (roomPill) {
+      roomPill.style.cursor = 'pointer';
+      roomPill.title = 'タップで通信を再同期';
+      roomPill.onclick = () => {
+        if (!onlineMode) return;
+        AUDIO.playClick();
+        const st = ENGINE.getState();
+        if (!st) return;
+        if (isMyTurn() && (st.phase === 'turn_start' || st.phase === 'resolving') && $('modal-backdrop').classList.contains('hidden')) {
+          st.phase = 'ready';
+          updateHUD();
+        }
+        pushStateToNetwork();
+        showBanner('🔄 みんなと通信を再同期したよ！');
+      };
+    }
     AUDIO.startBGM();
   }
 
@@ -862,6 +893,10 @@
     const st = ENGINE.getState();
     const p = ENGINE.getCurrentPlayer();
     if (!p) return;
+
+    const turnKey = `${st.turn}:${st.currentPlayerIndex}`;
+    if (lastStartedTurnKey === turnKey && st.phase !== 'turn_start') return;
+    lastStartedTurnKey = turnKey;
 
     const proceedPersonalTurn = () => {
       MAP.focusNode(p.nodeId, 0.78);
@@ -1197,6 +1232,7 @@
   }
 
   function finishTurn() {
+    closeModal();
     updateHUD();
     if (ENGINE.getState().phase === 'finished') {
       pushStateToNetwork();
@@ -1209,8 +1245,18 @@
       if (NET.isHost()) {
         ENGINE.saveAuto();
         NET.broadcast('turn_advance', { state: st });
+        setTimeout(() => {
+          if (ENGINE.getState() && ENGINE.getState().phase === 'turn_start') {
+            NET.broadcast('sync_state', { state: ENGINE.getState() });
+          }
+        }, 350);
       } else {
         NET.send('turn_advance', { state: st });
+        setTimeout(() => {
+          if (ENGINE.getState() && ENGINE.getState().phase === 'turn_start') {
+            NET.send('sync_state', { state: ENGINE.getState() });
+          }
+        }, 350);
       }
       updateHUD();
       if (isMyTurn()) {
