@@ -259,10 +259,16 @@ window.WC_BOARD = (() => {
   addPacificWrapTrack(26, 58, 4);                         // South Pacific (Auckland <-> Honolulu South)
   addTrack([[4, 26], [4, 13]]);                           // South Pacific -> Honolulu
 
-  // BFS reachable paths for dice roll
-  function findReachablePaths(startId, steps) {
+  // BFS reachable paths for dice roll (respects already-walked historyPath if provided)
+  function findReachablePaths(startId, steps, historyPath = null) {
     const results = new Map();
-    const queue = [{ id: startId, prev: null, path: [startId] }];
+    if (steps <= 0) {
+      results.set(startId, [startId]);
+      return results;
+    }
+    const blocked = new Set(historyPath ? historyPath.slice(0, -1) : []);
+    const initPrev = (historyPath && historyPath.length >= 2) ? historyPath[historyPath.length - 2] : null;
+    const queue = [{ id: startId, prev: initPrev, path: [startId] }];
 
     while (queue.length > 0) {
       const cur = queue.shift();
@@ -275,7 +281,7 @@ window.WC_BOARD = (() => {
       if (!node) continue;
       for (const nextId of node.neighbors) {
         if (nextId === cur.prev && node.neighbors.length > 1) continue;
-        if (cur.path.includes(nextId)) continue;
+        if (blocked.has(nextId) || cur.path.includes(nextId)) continue;
         queue.push({ id: nextId, prev: cur.id, path: [...cur.path, nextId] });
       }
     }
@@ -294,6 +300,38 @@ window.WC_BOARD = (() => {
       }
     }
     return results;
+  }
+
+  // Get Momotetsu-style step-by-step neighbor choices (Up/Down/Left/Right + Back step!)
+  function getStepChoices(currentId, historyPath, remainingSteps) {
+    const cur = NODES[currentId];
+    if (!cur || remainingSteps <= 0) return [];
+    const prevId = historyPath.length >= 2 ? historyPath[historyPath.length - 2] : null;
+    const walked = new Set(historyPath);
+    const choices = [];
+
+    for (const nid of cur.neighbors) {
+      const nxt = NODES[nid];
+      if (!nxt) continue;
+
+      let dir = 'right';
+      const dx = nxt.x - cur.x;
+      const dy = nxt.y - cur.y;
+      if (Math.abs(dx) > MAP_W * 0.5) {
+        dir = dx > 0 ? 'left' : 'right'; // Pacific wrap
+      } else if (Math.abs(dx) >= Math.abs(dy)) {
+        dir = dx > 0 ? 'right' : 'left';
+      } else {
+        dir = dy > 0 ? 'down' : 'up';
+      }
+
+      if (nid === prevId) {
+        choices.push({ nodeId: nid, dir, isBack: true });
+      } else if (!walked.has(nid)) {
+        choices.push({ nodeId: nid, dir, isBack: false });
+      }
+    }
+    return choices;
   }
 
   function cityDistance(cityIdA, cityIdB) {
@@ -324,6 +362,7 @@ window.WC_BOARD = (() => {
     NODE_LIST,
     EDGES,
     findReachablePaths,
+    getStepChoices,
     cityDistance,
     getSouvenirSellPrice
   };

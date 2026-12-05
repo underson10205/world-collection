@@ -294,30 +294,15 @@
         return;
       }
 
-      // ---- ONLINE TRADE NEGOTIATION ----
-      if (type === 'trade_offer') {
-        if (NET.isHost() && payload.toPlayerId !== myPlayerId) {
-          // Relay to target guest
+      // ---- ONLINE TWO-WAY REALTIME TRADE NEGOTIATION ----
+      if (type === 'trade_start' || type === 'trade_sync' || type === 'trade_complete' || type === 'trade_cancel') {
+        if (NET.isHost() && payload.toPlayerId && payload.toPlayerId !== myPlayerId) {
           const targetCid = Object.keys(seatMap).find(c => seatMap[c] === payload.toPlayerId);
-          if (targetCid) NET.sendTo(targetCid, 'trade_offer', payload);
+          if (targetCid) NET.sendTo(targetCid, type, payload);
           return;
         }
-        if (payload.toPlayerId === myPlayerId) {
-          showIncomingTradeOfferModal(payload);
-        }
-        return;
-      }
-
-      if (type === 'trade_response') {
-        if (NET.isHost() && payload.toPlayerId !== myPlayerId) {
-          const targetCid = Object.keys(seatMap).find(c => seatMap[c] === payload.toPlayerId);
-          if (targetCid) NET.sendTo(targetCid, 'trade_response', payload);
-          return;
-        }
-        if (payload.toPlayerId === myPlayerId && pendingTradeOffer) {
-          const cb = pendingTradeOffer;
-          pendingTradeOffer = null;
-          cb(payload.accepted);
+        if (!payload.toPlayerId || payload.toPlayerId === myPlayerId) {
+          handleIncomingTradeMessage(type, payload);
         }
         return;
       }
@@ -1169,6 +1154,89 @@
     }, 65);
   }
 
+  let stepMove = null; // { path: string[], remaining: number, choices: [], animating: boolean }
+
+  function clearStepMoveUI() {
+    stepMove = null;
+    currentReachable = null;
+    MAP.setReachable(null);
+    MAP.setStepChoices([]);
+    const dpad = $('step-dpad');
+    if (dpad) dpad.classList.add('hidden');
+  }
+
+  function refreshStepMoveUI() {
+    if (!stepMove) return;
+    const st = ENGINE.getState();
+    const curId = stepMove.path[stepMove.path.length - 1];
+    const choices = BOARD.getStepChoices(curId, stepMove.path, stepMove.remaining);
+    stepMove.choices = choices;
+    currentReachable = BOARD.findReachablePaths(curId, stepMove.remaining, stepMove.path);
+
+    MAP.setStepChoices(choices);
+    MAP.setReachable(currentReachable);
+    MAP.focusNode(curId, 0.72);
+
+    const dpad = $('step-dpad');
+    if (dpad) {
+      dpad.classList.remove('hidden');
+      $('dpad-steps').textContent = stepMove.remaining;
+      for (const dir of ['up', 'down', 'left', 'right']) {
+        const btn = $(`dpad-${dir}`);
+        const match = choices.find(c => !c.isBack && c.dir === dir);
+        if (btn) {
+          btn.disabled = !match;
+          btn.onclick = () => { if (match) executeOneStep(match.nodeId, false); };
+        }
+      }
+      const backBtn = $('dpad-back');
+      const backChoice = choices.find(c => c.isBack);
+      if (backBtn) {
+        backBtn.disabled = !backChoice;
+        backBtn.onclick = () => { if (backChoice) executeOneStep(backChoice.nodeId, true); };
+      }
+    }
+
+    st.phase = 'choosing_move';
+    updateHUD();
+    showBanner(`🎲 あと ${stepMove.remaining}マス！緑の矢印マスか十字キーで1歩ずつ進もう（↩️でもどれるよ）`);
+  }
+
+  function executeOneStep(targetNodeId, isBack) {
+    const st = ENGINE.getState();
+    const p = ENGINE.getCurrentPlayer();
+    if (!p || !stepMove || stepMove.animating) return;
+
+    const fromId = stepMove.path[stepMove.path.length - 1];
+    stepMove.animating = true;
+    const segPath = [fromId, targetNodeId];
+
+    if (onlineMode) {
+      sendNetMsg('plane_anim', { playerIndex: st.currentPlayerIndex, path: segPath });
+    }
+
+    MAP.startPlaneAnimation(st.currentPlayerIndex, segPath, () => {
+      p.nodeId = targetNodeId;
+      if (isBack) {
+        stepMove.path.pop();
+        stepMove.remaining++;
+      } else {
+        stepMove.path.push(targetNodeId);
+        stepMove.remaining--;
+      }
+      stepMove.animating = false;
+      ENGINE.saveAuto();
+      pushStateToNetwork();
+
+      if (stepMove.remaining <= 0) {
+        clearStepMoveUI();
+        handleArrival(targetNodeId);
+      } else {
+        refreshStepMoveUI();
+      }
+    });
+  }
+
   function handleRollDice(baseDiceCount) {
     const st = ENGINE.getState();
     const p = ENGINE.getCurrentPlayer();
@@ -1186,41 +1254,70 @@
     }
 
     playDiceRollAnimation(rolls, sum, () => {
-      const paths = BOARD.findReachablePaths(p.nodeId, sum);
-      currentReachable = paths;
-      st.phase = 'choosing_move';
-      MAP.setReachable(paths);
-      updateHUD();
-
-      const diceStr = rolls.map(r => `[${r}]`).join(' + ');
-      showBanner(`🎲 ${diceStr} ＝ ${sum}マス進む！光っているマスをクリックしてね！`);
-      MAP.focusNode(p.nodeId, 0.56);
+      stepMove = {
+        path: [p.nodeId],
+        remaining: sum,
+        choices: [],
+        animating: false
+      };
+      refreshStepMoveUI();
     });
   }
 
   function handleMapNodeClick(nodeId) {
     const st = ENGINE.getState();
-    if (!isMyTurn() || st.phase !== 'choosing_move' || !currentReachable || !currentReachable.has(nodeId)) return;
+    if (!isMyTurn() || st.phase !== 'choosing_move' || !stepMove || stepMove.animating) return;
 
-    const path = currentReachable.get(nodeId);
-    currentReachable = null;
-    MAP.setReachable(null);
-    st.phase = 'moving';
-    showBanner('✈️ しゅっぱーつ！！');
-    updateHUD();
-
-    if (onlineMode) {
-      pushStateToNetwork('plane_anim', { playerIndex: st.currentPlayerIndex, path });
+    // 1. Step-by-step neighbor arrow click (preferred — lets you choose ANY route & undo!)
+    const stepMatch = (stepMove.choices || []).find(c => c.nodeId === nodeId);
+    if (stepMatch) {
+      executeOneStep(stepMatch.nodeId, stepMatch.isBack);
+      return;
     }
 
-    MAP.startPlaneAnimation(st.currentPlayerIndex, path, () => {
-      const p = ENGINE.getCurrentPlayer();
-      p.nodeId = nodeId;
-      ENGINE.saveAuto();
-      pushStateToNetwork();
-      handleArrival(nodeId);
-    });
+    // 2. Direct jump to a glowing final destination space
+    if (currentReachable && currentReachable.has(nodeId)) {
+      const path = currentReachable.get(nodeId);
+      clearStepMoveUI();
+      st.phase = 'moving';
+      showBanner('✈️ しゅっぱーつ！！');
+      updateHUD();
+
+      if (onlineMode) {
+        pushStateToNetwork('plane_anim', { playerIndex: st.currentPlayerIndex, path });
+      }
+
+      MAP.startPlaneAnimation(st.currentPlayerIndex, path, () => {
+        const p = ENGINE.getCurrentPlayer();
+        p.nodeId = nodeId;
+        ENGINE.saveAuto();
+        pushStateToNetwork();
+        handleArrival(nodeId);
+      });
+    }
   }
+
+  // Keyboard arrow keys support for PC players during step-by-step movement
+  window.addEventListener('keydown', (e) => {
+    if (!stepMove || stepMove.animating || !isMyTurn()) return;
+    if (!$('modal-backdrop').classList.contains('hidden')) return;
+    const keyMap = { ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right' };
+    if (keyMap[e.key]) {
+      const dir = keyMap[e.key];
+      const match = (stepMove.choices || []).find(c => !c.isBack && c.dir === dir)
+        || (stepMove.choices || []).find(c => c.isBack && c.dir === dir);
+      if (match) {
+        e.preventDefault();
+        executeOneStep(match.nodeId, match.isBack);
+      }
+    } else if (e.key === 'Backspace') {
+      const back = (stepMove.choices || []).find(c => c.isBack);
+      if (back) {
+        e.preventDefault();
+        executeOneStep(back.nodeId, true);
+      }
+    }
+  });
 
   // ================= CONVENIENCE ITEMS =================
   function openItemModal() {
@@ -1440,213 +1537,317 @@
     });
   }
 
+  let activeTrade = null; // { pAId, pBId, offerA, offerB, readyA, readyB, onDone }
+
+  function sendTradeMsg(toPlayerId, type, payload) {
+    if (!onlineMode) return;
+    const msg = { ...payload, toPlayerId };
+    if (NET.isHost()) {
+      const targetCid = Object.keys(seatMap).find(c => seatMap[c] === toPlayerId);
+      if (targetCid) NET.sendTo(targetCid, type, msg);
+    } else {
+      NET.send(type, msg);
+    }
+  }
+
   function openFreeTradeModal(pA, pB, onDone) {
-    const offerA = { cards: {}, money: 0 };
-    const offerB = { cards: {}, money: 0 };
+    activeTrade = {
+      pAId: pA.id,
+      pBId: pB.id,
+      offerA: { cards: {}, money: 0 },
+      offerB: { cards: {}, money: 0 },
+      readyA: false,
+      readyB: false,
+      onDone
+    };
+    if (onlineMode) {
+      // Open interactive trade screen on partner's device too!
+      sendTradeMsg(pB.id, 'trade_start', { pAId: pA.id, pBId: pB.id });
+    }
+    renderActiveTradeModal();
+  }
 
-    function renderTradeUI() {
-      const renderCol = (player, partner, offer, side) => {
-        const ownedIds = Object.keys(player.cards).filter(id => player.cards[id] > 0);
-        ownedIds.sort((a, b) => (!partner.cards[a] ? 0 : 1) - (!partner.cards[b] ? 0 : 1));
+  function handleIncomingTradeMessage(type, payload) {
+    const st = ENGINE.getState();
+    if (!st) return;
 
-        return `
-          <div class="trade-col">
-            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+    if (type === 'trade_start') {
+      AUDIO.playFanfare();
+      activeTrade = {
+        pAId: payload.pAId,
+        pBId: payload.pBId,
+        offerA: { cards: {}, money: 0 },
+        offerB: { cards: {}, money: 0 },
+        readyA: false,
+        readyB: false,
+        onDone: null
+      };
+      renderActiveTradeModal();
+      return;
+    }
+
+    if (type === 'trade_sync' && activeTrade) {
+      activeTrade.offerA = payload.offerA || { cards: {}, money: 0 };
+      activeTrade.offerB = payload.offerB || { cards: {}, money: 0 };
+      activeTrade.readyA = !!payload.readyA;
+      activeTrade.readyB = !!payload.readyB;
+      AUDIO.playClick();
+
+      // If both players pressed OK, initiator (pA) finalizes the trade!
+      if (activeTrade.readyA && activeTrade.readyB && (!onlineMode || myPlayerId === activeTrade.pAId)) {
+        finalizeActiveTrade();
+        return;
+      }
+      renderActiveTradeModal();
+      return;
+    }
+
+    if (type === 'trade_complete') {
+      const doneCb = activeTrade?.onDone;
+      activeTrade = null;
+      AUDIO.playFanfare();
+      updateHUD();
+      openModal({
+        title: '🤝 交換せいりつ！！',
+        bodyHtml: `
+          <div style="text-align:center;padding:14px;">
+            <div style="font-size:44px;">✨🤝✨</div>
+            <p style="font-size:17px;font-weight:900;margin-top:8px;">${payload.msg}</p>
+            ${payload.extra ? `<div style="margin-top:10px;color:#b45309;font-weight:900;">${payload.extra}</div>` : ''}
+          </div>
+        `,
+        footerHtml: `<button id="btn-trade-done" class="btn btn-primary btn-lg">わかった！</button>`,
+        privateModal: true
+      });
+      $('btn-trade-done').onclick = () => { AUDIO.playClick(); closeModal(); if (doneCb) doneCb(); };
+      return;
+    }
+
+    if (type === 'trade_cancel') {
+      const doneCb = activeTrade?.onDone;
+      activeTrade = null;
+      AUDIO.playLose();
+      openModal({
+        title: '🤝 交換キャンセル',
+        bodyHtml: `<div style="text-align:center;padding:16px;font-weight:800;">${payload.byName || '相手'}が交換をキャンセルしたよ。</div>`,
+        footerHtml: `<button id="btn-tr-rej-ok" class="btn btn-primary">つぎへ</button>`,
+        privateModal: true
+      });
+      $('btn-tr-rej-ok').onclick = () => { AUDIO.playClick(); closeModal(); if (doneCb) doneCb(); };
+    }
+  }
+
+  function finalizeActiveTrade() {
+    if (!activeTrade) return;
+    const st = ENGINE.getState();
+    const pA = st.players.find(p => p.id === activeTrade.pAId);
+    const pB = st.players.find(p => p.id === activeTrade.pBId);
+    const doneCb = activeTrade.onDone;
+    const res = ENGINE.executeTrade(pA, pB, activeTrade.offerA, activeTrade.offerB);
+    if (!res.ok) return;
+
+    const msg = `${pA.name} と ${pB.name} の交換が成立したよ！`;
+    const extra = [...res.bonusesA, ...res.bonusesB].join('<br>');
+    activeTrade = null;
+
+    AUDIO.playFanfare();
+    pushStateToNetwork();
+    if (onlineMode) {
+      sendTradeMsg(pB.id, 'trade_complete', { msg, extra });
+    }
+    updateHUD();
+
+    openModal({
+      title: '🤝 交換せいりつ！！',
+      bodyHtml: `
+        <div style="text-align:center;padding:14px;">
+          <div style="font-size:44px;">✨🤝✨</div>
+          <p style="font-size:17px;font-weight:900;margin-top:8px;">${msg}</p>
+          ${extra ? `<div style="margin-top:10px;color:#b45309;font-weight:900;">${extra}</div>` : ''}
+        </div>
+      `,
+      footerHtml: `<button id="btn-trade-done" class="btn btn-primary btn-lg">つぎへ</button>`,
+      privateModal: true
+    });
+    $('btn-trade-done').onclick = () => { AUDIO.playClick(); closeModal(); if (doneCb) doneCb(); };
+  }
+
+  function renderActiveTradeModal() {
+    if (!activeTrade) return;
+    const st = ENGINE.getState();
+    const pA = st.players.find(p => p.id === activeTrade.pAId);
+    const pB = st.players.find(p => p.id === activeTrade.pBId);
+    if (!pA || !pB) return;
+
+    const canEditA = !onlineMode || myPlayerId === pA.id;
+    const canEditB = !onlineMode || myPlayerId === pB.id;
+    const partnerId = myPlayerId === pA.id ? pB.id : pA.id;
+
+    const pushTradeSync = () => {
+      if (!onlineMode || !activeTrade) return;
+      sendTradeMsg(partnerId, 'trade_sync', {
+        pAId: activeTrade.pAId,
+        pBId: activeTrade.pBId,
+        offerA: activeTrade.offerA,
+        offerB: activeTrade.offerB,
+        readyA: activeTrade.readyA,
+        readyB: activeTrade.readyB
+      });
+    };
+
+    const renderCol = (player, partner, offer, side, editable, isReady) => {
+      const ownedIds = Object.keys(player.cards).filter(id => player.cards[id] > 0);
+      ownedIds.sort((a, b) => (!partner.cards[a] ? 0 : 1) - (!partner.cards[b] ? 0 : 1));
+
+      return `
+        <div class="trade-col" style="${editable ? 'border-color:#2563eb;background:#f8fafc;' : 'opacity:0.92;'}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:8px;">
               <img src="${BALL.getBallDataURL(player.avatarId, 64)}" style="width:36px;height:36px;" />
               <div>
-                <div style="font-weight:900;font-size:15px;">${player.name} が出すもの</div>
+                <div style="font-weight:900;font-size:15px;">${player.name} ${editable && onlineMode ? '<span class="you-tag">あなた</span>' : ''}</div>
                 <div style="font-size:12px;color:#64748b;">所持金: ${player.money.toLocaleString()}G</div>
               </div>
             </div>
-            <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;">
-              <span style="font-size:13px;font-weight:800;">💰お金:</span>
-              <input type="number" min="0" max="${player.money}" step="500" value="${offer.money}" class="trade-money-input" data-side="${side}" />
-              <span style="font-size:12px;font-weight:800;">G</span>
-            </div>
-            <div class="trade-card-list">
-              ${ownedIds.length === 0 ? '<div style="font-size:12px;color:#94a3b8;padding:10px;">カードがありません</div>' : ownedIds.map(cid => {
-                const c = DATA.getCountry(cid);
-                const rInfo = DATA.getRarityInfo(c.rarity);
-                const have = player.cards[cid];
-                const sel = offer.cards[cid] || 0;
-                const isPartnerNew = !partner.cards[cid];
-                return `
-                  <div class="trade-card-row" style="${sel > 0 ? 'border-color:#2563eb;background:#eff6ff;' : ''}">
-                    <div style="display:flex;align-items:center;gap:6px;min-width:0;">
-                      <img src="${BALL.getBallDataURL(cid, 48)}" />
-                      <div style="min-width:0;line-height:1.25;">
-                        <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                          ${c.name} <span style="color:#64748b;">(持:${have})</span>
-                          ${isPartnerNew ? '<span style="color:#ef4444;font-size:10px;">相手未所持!</span>' : ''}
-                        </div>
-                        <div style="font-size:10px;font-weight:900;color:${rInfo.color};">${rInfo.label}</div>
+            ${onlineMode ? `<span style="font-size:12px;font-weight:900;padding:3px 8px;border-radius:999px;background:${isReady ? '#dcfce7' : '#e2e8f0'};color:${isReady ? '#15803d' : '#475569'};">${isReady ? '✅ OK!' : 'えらび中…'}</span>` : ''}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;">
+            <span style="font-size:13px;font-weight:800;">💰お金:</span>
+            ${editable
+              ? `<input type="number" min="0" max="${player.money}" step="500" value="${offer.money}" class="trade-money-input" data-side="${side}" />`
+              : `<strong style="font-size:15px;color:#b45309;">${(offer.money || 0).toLocaleString()}</strong>`}
+            <span style="font-size:12px;font-weight:800;">G</span>
+          </div>
+          <div class="trade-card-list">
+            ${ownedIds.length === 0 ? '<div style="font-size:12px;color:#94a3b8;padding:10px;">カードがありません</div>' : ownedIds.map(cid => {
+              const c = DATA.getCountry(cid);
+              const rInfo = DATA.getRarityInfo(c.rarity);
+              const have = player.cards[cid];
+              const sel = offer.cards[cid] || 0;
+              const isPartnerNew = !partner.cards[cid];
+              return `
+                <div class="trade-card-row" style="${sel > 0 ? 'border-color:#2563eb;background:#eff6ff;' : ''}">
+                  <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                    <img src="${BALL.getBallDataURL(cid, 48)}" />
+                    <div style="min-width:0;line-height:1.25;">
+                      <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                        ${c.name} <span style="color:#64748b;">(持:${have})</span>
+                        ${isPartnerNew ? '<span style="color:#ef4444;font-size:10px;">相手未所持!</span>' : ''}
                       </div>
-                    </div>
-                    <div style="display:flex;align-items:center;gap:4px;">
-                      <button class="btn btn-secondary btn-sm t-dec" data-side="${side}" data-cid="${cid}" style="padding:2px 8px;">-</button>
-                      <span style="min-width:18px;text-align:center;">${sel}</span>
-                      <button class="btn btn-primary btn-sm t-inc" data-side="${side}" data-cid="${cid}" style="padding:2px 8px;">+</button>
+                      <div style="font-size:10px;font-weight:900;color:${rInfo.color};">${rInfo.label}</div>
                     </div>
                   </div>
-                `;
-              }).join('')}
-            </div>
+                  <div style="display:flex;align-items:center;gap:4px;">
+                    ${editable ? `<button class="btn btn-secondary btn-sm t-dec" data-side="${side}" data-cid="${cid}" style="padding:2px 8px;">-</button>` : ''}
+                    <span style="min-width:22px;text-align:center;font-weight:900;color:${sel > 0 ? '#1d4ed8' : '#64748b'};">${sel}枚</span>
+                    ${editable ? `<button class="btn btn-primary btn-sm t-inc" data-side="${side}" data-cid="${cid}" style="padding:2px 8px;">+</button>` : ''}
+                  </div>
+                </div>
+              `;
+            }).join('')}
           </div>
-        `;
-      };
-
-      openModal({
-        title: `🤝 自由トレード交渉：${pA.name} ⇄ ${pB.name}`,
-        bodyHtml: `<div class="trade-cols">${renderCol(pA, pB, offerA, 'A')}${renderCol(pB, pA, offerB, 'B')}</div>`,
-        footerHtml: `
-          <button id="btn-trade-cancel" class="btn btn-secondary">やめる</button>
-          <button id="btn-trade-confirm" class="btn btn-green btn-lg">${onlineMode ? '📨 相手にオファーを送る！' : '🤝 この条件で交換する！'}</button>
-        `
-      });
-
-      document.querySelectorAll('.trade-money-input').forEach(inp => {
-        inp.oninput = () => {
-          const v = Math.max(0, Number(inp.value) || 0);
-          if (inp.dataset.side === 'A') offerA.money = Math.min(pA.money, v);
-          else offerB.money = Math.min(pB.money, v);
-        };
-      });
-      document.querySelectorAll('.t-inc').forEach(btn => {
-        btn.onclick = () => {
-          AUDIO.playClick();
-          const pl = btn.dataset.side === 'A' ? pA : pB;
-          const of = btn.dataset.side === 'A' ? offerA : offerB;
-          if ((of.cards[btn.dataset.cid] || 0) < (pl.cards[btn.dataset.cid] || 0)) {
-            of.cards[btn.dataset.cid] = (of.cards[btn.dataset.cid] || 0) + 1;
-            renderTradeUI();
-          }
-        };
-      });
-      document.querySelectorAll('.t-dec').forEach(btn => {
-        btn.onclick = () => {
-          AUDIO.playClick();
-          const of = btn.dataset.side === 'A' ? offerA : offerB;
-          if ((of.cards[btn.dataset.cid] || 0) > 0) {
-            of.cards[btn.dataset.cid]--;
-            if (of.cards[btn.dataset.cid] <= 0) delete of.cards[btn.dataset.cid];
-            renderTradeUI();
-          }
-        };
-      });
-
-      $('btn-trade-cancel').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
-      $('btn-trade-confirm').onclick = () => {
-        const finalizeTrade = () => {
-          const res = ENGINE.executeTrade(pA, pB, offerA, offerB);
-          if (!res.ok) return;
-          AUDIO.playFanfare();
-          pushStateToNetwork();
-          updateHUD();
-          const extra = [...res.bonusesA, ...res.bonusesB].join('<br>');
-          openModal({
-            title: '🤝 交換せいりつ！！',
-            bodyHtml: `
-              <div style="text-align:center;padding:14px;">
-                <div style="font-size:44px;">✨🤝✨</div>
-                <p style="font-size:17px;font-weight:900;margin-top:8px;">${pA.name} と ${pB.name} の交換が成立したよ！</p>
-                ${extra ? `<div style="margin-top:10px;color:#b45309;font-weight:900;">${extra}</div>` : ''}
-              </div>
-            `,
-            footerHtml: `<button id="btn-trade-done" class="btn btn-primary btn-lg">つぎへ</button>`
-          });
-          $('btn-trade-done').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
-        };
-
-        if (!onlineMode) {
-          finalizeTrade();
-        } else {
-          // Send offer to partner's PC/tablet for approval!
-          const payload = {
-            fromPlayerId: pA.id, fromName: pA.name,
-            toPlayerId: pB.id, toName: pB.name,
-            offerA, offerB
-          };
-          if (NET.isHost()) {
-            const targetCid = Object.keys(seatMap).find(c => seatMap[c] === pB.id);
-            if (targetCid) NET.sendTo(targetCid, 'trade_offer', payload);
-          } else {
-            NET.send('trade_offer', payload);
-          }
-
-          pendingTradeOffer = (accepted) => {
-            if (accepted) finalizeTrade();
-            else {
-              AUDIO.playLose();
-              openModal({
-                title: '🤝 交換キャンセル',
-                bodyHtml: `<div style="text-align:center;padding:16px;font-weight:800;">${pB.name}は今回は交換を見送ったよ。</div>`,
-                footerHtml: `<button id="btn-tr-rej-ok" class="btn btn-primary">つぎへ</button>`
-              });
-              $('btn-tr-rej-ok').onclick = () => { AUDIO.playClick(); closeModal(); onDone(); };
-            }
-          };
-
-          openModal({
-            title: '📨 相手の返事を待っています…',
-            bodyHtml: `<div style="text-align:center;padding:20px;font-weight:800;">${pB.name}の画面に交換オファーを送ったよ！返事を待ってね…</div>`,
-            footerHtml: `<button id="btn-tr-abort" class="btn btn-secondary">取り消す</button>`
-          });
-          $('btn-tr-abort').onclick = () => { pendingTradeOffer = null; closeModal(); onDone(); };
-        }
-      };
-    }
-
-    renderTradeUI();
-  }
-
-  function showIncomingTradeOfferModal(payload) {
-    AUDIO.playFanfare();
-    const fmtOffer = (of) => {
-      const parts = [];
-      for (const [cid, qty] of Object.entries(of.cards || {})) {
-        if (qty > 0) {
-          const c = DATA.getCountry(cid);
-          const rInfo = c ? DATA.getRarityInfo(c.rarity) : null;
-          const rTag = rInfo ? ` <span style="color:${rInfo.color};font-size:12px;">(${rInfo.label})</span>` : '';
-          parts.push(`${c?.name || cid}${rTag} ×${qty}`);
-        }
-      }
-      if (of.money > 0) parts.push(`💰 ${of.money.toLocaleString()}G`);
-      return parts.length ? parts.join('、') : 'なし';
+        </div>
+      `;
     };
 
+    const myReady = myPlayerId === pA.id ? activeTrade.readyA : activeTrade.readyB;
+    const confirmLabel = !onlineMode
+      ? '🤝 この条件で交換する！'
+      : (myReady ? '⏳ 相手のOKを待っています…（押して解除）' : '✅ これでOK！（双方がOKで成立）');
+
     openModal({
-      title: `🤝 ${payload.fromName}から交換オファーが届いたよ！`,
+      title: `🤝 自由トレード交渉：${pA.name} ⇄ ${pB.name}`,
       bodyHtml: `
-        <div style="padding:10px;font-size:15px;font-weight:800;">
-          <div style="background:#eff6ff;padding:12px;border-radius:12px;margin-bottom:10px;">
-            🎁 <strong>もらえるもの（${payload.fromName}から）：</strong><br>${fmtOffer(payload.offerA)}
-          </div>
-          <div style="background:#fef3c7;padding:12px;border-radius:12px;">
-            📤 <strong>わたしがあげるもの：</strong><br>${fmtOffer(payload.offerB)}
-          </div>
+        <p style="font-size:12px;font-weight:800;color:#475569;text-align:center;margin-bottom:8px;">
+          ${onlineMode ? 'それぞれ自分の列のカードとお金を選んでね！お互いが「✅ これでOK！」を押すと交換成立！' : 'それぞれのカードとお金を自由に選んでね！'}
+        </p>
+        <div class="trade-cols">
+          ${renderCol(pA, pB, activeTrade.offerA, 'A', canEditA, activeTrade.readyA)}
+          ${renderCol(pB, pA, activeTrade.offerB, 'B', canEditB, activeTrade.readyB)}
         </div>
       `,
       footerHtml: `
-        <button id="btn-in-trade-no" class="btn btn-secondary">❌ ことわる</button>
-        <button id="btn-in-trade-yes" class="btn btn-green btn-lg">⭕ 交換する！</button>
+        <button id="btn-trade-cancel" class="btn btn-secondary">やめる</button>
+        <button id="btn-trade-confirm" class="btn ${myReady ? 'btn-gold' : 'btn-green'} btn-lg">${confirmLabel}</button>
       `,
       privateModal: true
     });
 
-    const reply = (accepted) => {
+    document.querySelectorAll('.trade-money-input').forEach(inp => {
+      inp.onchange = () => {
+        if (!activeTrade) return;
+        const v = Math.max(0, Number(inp.value) || 0);
+        if (inp.dataset.side === 'A') activeTrade.offerA.money = Math.min(pA.money, v);
+        else activeTrade.offerB.money = Math.min(pB.money, v);
+        activeTrade.readyA = false;
+        activeTrade.readyB = false;
+        pushTradeSync();
+        renderActiveTradeModal();
+      };
+    });
+
+    document.querySelectorAll('.t-inc').forEach(btn => {
+      btn.onclick = () => {
+        if (!activeTrade) return;
+        AUDIO.playClick();
+        const pl = btn.dataset.side === 'A' ? pA : pB;
+        const of = btn.dataset.side === 'A' ? activeTrade.offerA : activeTrade.offerB;
+        if ((of.cards[btn.dataset.cid] || 0) < (pl.cards[btn.dataset.cid] || 0)) {
+          of.cards[btn.dataset.cid] = (of.cards[btn.dataset.cid] || 0) + 1;
+          activeTrade.readyA = false;
+          activeTrade.readyB = false;
+          pushTradeSync();
+          renderActiveTradeModal();
+        }
+      };
+    });
+
+    document.querySelectorAll('.t-dec').forEach(btn => {
+      btn.onclick = () => {
+        if (!activeTrade) return;
+        AUDIO.playClick();
+        const of = btn.dataset.side === 'A' ? activeTrade.offerA : activeTrade.offerB;
+        if ((of.cards[btn.dataset.cid] || 0) > 0) {
+          of.cards[btn.dataset.cid]--;
+          if (of.cards[btn.dataset.cid] <= 0) delete of.cards[btn.dataset.cid];
+          activeTrade.readyA = false;
+          activeTrade.readyB = false;
+          pushTradeSync();
+          renderActiveTradeModal();
+        }
+      };
+    });
+
+    $('btn-trade-cancel').onclick = () => {
       AUDIO.playClick();
+      const doneCb = activeTrade?.onDone;
+      const myName = getMyPlayer()?.name || '相手';
+      if (onlineMode && activeTrade) {
+        sendTradeMsg(partnerId, 'trade_cancel', { byName: myName });
+      }
+      activeTrade = null;
       closeModal();
-      const resp = { toPlayerId: payload.fromPlayerId, accepted };
-      if (NET.isHost()) {
-        const targetCid = Object.keys(seatMap).find(c => seatMap[c] === payload.fromPlayerId);
-        if (targetCid) NET.sendTo(targetCid, 'trade_response', resp);
+      if (doneCb) doneCb();
+    };
+
+    $('btn-trade-confirm').onclick = () => {
+      if (!activeTrade) return;
+      AUDIO.playClick();
+      if (!onlineMode) {
+        finalizeActiveTrade();
+        return;
+      }
+      if (myPlayerId === pA.id) activeTrade.readyA = !activeTrade.readyA;
+      else activeTrade.readyB = !activeTrade.readyB;
+
+      pushTradeSync();
+      if (activeTrade.readyA && activeTrade.readyB) {
+        if (myPlayerId === pA.id) finalizeActiveTrade();
+        else renderActiveTradeModal();
       } else {
-        NET.send('trade_response', resp);
+        renderActiveTradeModal();
       }
     };
-    $('btn-in-trade-yes').onclick = () => reply(true);
-    $('btn-in-trade-no').onclick = () => reply(false);
   }
 
   // ================= DOKAPON-STYLE TREASURE ROULETTE =================

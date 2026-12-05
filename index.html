@@ -151,6 +151,22 @@
         <button id="btn-fit-world" class="map-ctrl-btn" title="世界全体">🌍</button>
         <button id="btn-focus-me" class="map-ctrl-btn" title="自分の位置">📍</button>
       </div>
+
+      <!-- Momotetsu-style Step-by-Step Direction Pad (for iPad & PC!) -->
+      <div id="step-dpad" class="step-dpad hidden">
+        <div class="dpad-remain">あと <span id="dpad-steps">0</span> マス</div>
+        <div class="dpad-grid">
+          <div></div>
+          <button class="dpad-btn" data-dir="up" id="dpad-up">⬆️</button>
+          <div></div>
+          <button class="dpad-btn" data-dir="left" id="dpad-left">⬅️</button>
+          <button class="dpad-btn dpad-back" id="dpad-back" title="1歩もどる">↩️</button>
+          <button class="dpad-btn" data-dir="right" id="dpad-right">➡️</button>
+          <div></div>
+          <button class="dpad-btn" data-dir="down" id="dpad-down">⬇️</button>
+          <div></div>
+        </div>
+      </div>
     </main>
 
     <!-- Bottom Action Bar -->

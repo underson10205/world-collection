@@ -11,6 +11,7 @@ window.WC_MAP = (() => {
   let dragStart = { x: 0, y: 0, camX: 0, camY: 0, moved: false };
   let hoverNodeId = null;
   let reachableMap = null; // Map<nodeId, path[]>
+  let stepChoices = [];    // [{ nodeId, dir, isBack }]
   let onNodeClick = null;
   let animPlane = null; // { playerIndex, path, segIndex, segT, onDone }
   let time = 0;
@@ -120,10 +121,28 @@ window.WC_MAP = (() => {
   }
 
   function findNodeAt(wx, wy, isTouch = false) {
-    // When choosing a destination space, prioritize reachable glowing nodes with a generous finger-sized radius!
-    if (reachableMap && reachableMap.size > 0) {
-      const screenPad = isTouch ? 48 : 30;
+    // 1. Prioritize immediate step-by-step neighbor arrows!
+    if (stepChoices && stepChoices.length > 0) {
+      const screenPad = isTouch ? 48 : 32;
       const worldRadius = Math.max(36, screenPad / cam.zoom);
+      let bestStep = null;
+      let bestD = worldRadius;
+      for (const ch of stepChoices) {
+        const n = BOARD.NODES[ch.nodeId];
+        if (!n) continue;
+        const d = Math.hypot(n.x - wx, n.y - wy);
+        if (d < bestD) {
+          bestD = d;
+          bestStep = ch.nodeId;
+        }
+      }
+      if (bestStep) return bestStep;
+    }
+
+    // 2. Next prioritize reachable glowing goal spaces
+    if (reachableMap && reachableMap.size > 0) {
+      const screenPad = isTouch ? 44 : 28;
+      const worldRadius = Math.max(34, screenPad / cam.zoom);
       let bestReach = null;
       let bestD = worldRadius;
       for (const nid of reachableMap.keys()) {
@@ -176,6 +195,10 @@ window.WC_MAP = (() => {
 
   function setReachable(mapOrNull) {
     reachableMap = mapOrNull;
+  }
+
+  function setStepChoices(choices) {
+    stepChoices = choices || [];
   }
 
   function startPlaneAnimation(playerIndex, path, onDone) {
@@ -596,6 +619,32 @@ window.WC_MAP = (() => {
       drawAirplaneWithBall(px, py, angle, p, isCurrent);
     });
 
+    // 9. Draw Momotetsu-style step-by-step directional arrows on adjacent spaces!
+    if (stepChoices && stepChoices.length > 0 && !animPlane) {
+      const arrows = { up: '▲', down: '▼', left: '◀', right: '▶' };
+      const bob = Math.sin(time * 8) * 4;
+      for (const ch of stepChoices) {
+        const n = BOARD.NODES[ch.nodeId];
+        if (!n) continue;
+        ctx.save();
+        ctx.translate(n.x, n.y - 24 + bob);
+        ctx.fillStyle = ch.isBack ? '#f97316' : '#16a34a';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, 0, 17, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '900 15px "M PLUS Rounded 1c", system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(ch.isBack ? '↩' : (arrows[ch.dir] || '●'), 0, 1);
+        ctx.restore();
+      }
+    }
+
     ctx.restore();
   }
 
@@ -607,6 +656,7 @@ window.WC_MAP = (() => {
     zoomBy,
     fitWorld,
     setReachable,
+    setStepChoices,
     startPlaneAnimation
   };
 })();

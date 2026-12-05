@@ -1092,3 +1092,50 @@ body {
   border-radius: 999px;
   margin-right: 8px;
 }
+
+/* ================= MOMOTETSU STEP-BY-STEP D-PAD ================= */
+.step-dpad {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 3px solid #fde047;
+  border-radius: 18px;
+  padding: 10px 12px;
+  z-index: 25;
+  text-align: center;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+}
+.dpad-remain {
+  color: #fde047;
+  font-weight: 900;
+  font-size: 14px;
+  margin-bottom: 6px;
+}
+.dpad-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 48px);
+  grid-template-rows: repeat(3, 48px);
+  gap: 5px;
+}
+.dpad-btn {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  border: 2px solid #ffffff;
+  background: linear-gradient(180deg, #22c55e, #15803d);
+  color: #fff;
+  font-size: 20px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dpad-btn.dpad-back {
+  background: linear-gradient(180deg, #fb923c, #ea580c);
+}
+.dpad-btn:disabled {
+  opacity: 0.22;
+  cursor: not-allowed;
+  background: #475569;
+}
