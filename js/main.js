@@ -360,6 +360,21 @@
         return;
       }
 
+      if (type === 'mirror_lottery') {
+        if (NET.isHost()) NET.broadcast('mirror_lottery', payload, fromCid);
+        if (isSpectatorModalOpen) {
+          const drum = $('lottery-drum');
+          if (drum) drum.innerHTML = payload.html;
+          if (payload.done) {
+            if (payload.won) AUDIO.playFanfare();
+            else AUDIO.playLose();
+          } else {
+            AUDIO.playTick();
+          }
+        }
+        return;
+      }
+
       if (type === 'dice_anim') {
         if (NET.isHost()) NET.broadcast('dice_anim', payload, fromCid);
         if (!isMyTurn()) {
@@ -2233,8 +2248,10 @@
           const labels = ['1等 100,000G!', '2等 30,000G!', '3等 10,000G!', '4等 3,500G', '5等 1,200G', 'はずれ…'];
           let t = 0;
           const iv = setInterval(() => {
-            drum.textContent = `🎰 ${labels[t % labels.length]}`;
+            const label = `🎰 ${labels[t % labels.length]}`;
+            drum.textContent = label;
             AUDIO.playTick();
+            if (onlineMode && isMyTurn()) sendNetMsg('mirror_lottery', { html: label, done: false });
             t++;
             if (t >= 16) {
               clearInterval(iv);
@@ -2247,9 +2264,12 @@
               } else {
                 AUDIO.playLose();
               }
-              drum.innerHTML = `<span style="color:${result.color};font-size:22px;">${result.msg}</span>`;
+              const resHtml = `<span style="color:${result.color};font-size:22px;">${result.msg}</span>`;
+              drum.innerHTML = resHtml;
               lotteryBusy = false;
+              if (onlineMode && isMyTurn()) sendNetMsg('mirror_lottery', { html: resHtml, done: true, won: result.prize > 0 });
               pushStateToNetwork();
+              syncMirrorSnapshot();
               updateHUD();
               setTimeout(() => renderCity(), 1400);
             }
