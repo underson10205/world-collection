@@ -10,8 +10,7 @@ window.WC_ENGINE = (() => {
   let state = null;
 
   function createPlayer(idx, name, avatarId) {
-    const startCities = ['city_tokyo', 'city_paris', 'city_ny', 'city_sydney'];
-    const startNode = startCities[idx % startCities.length];
+    const startNode = 'city_tokyo'; // 全員同じスタート地点（東京）から出発！
     const p = {
       id: `p_${idx + 1}`,
       name: name || `プレイヤー${idx + 1}`,

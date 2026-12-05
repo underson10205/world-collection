@@ -49,8 +49,42 @@
     return st.players.find(p => p.id === myPlayerId) || ENGINE.getCurrentPlayer();
   }
 
-  // ================= MODAL SYSTEM =================
-  function openModal({ title, bodyHtml, footerHtml = '', closable = false, onClose = null }) {
+  // ================= MODAL & SPECTATOR MIRROR SYSTEM =================
+  let isViewingPrivateModal = false;
+  let isSpectatorModalOpen = false;
+
+  function sendNetMsg(type, payload) {
+    if (!onlineMode) return;
+    if (NET.isHost()) NET.broadcast(type, payload);
+    else if (NET.isGuest()) NET.send(type, payload);
+  }
+
+  function broadcastMirrorUI(open, title = '', bodyHtml = '') {
+    if (!onlineMode || !isMyTurn()) return;
+    const cur = ENGINE.getCurrentPlayer();
+    sendNetMsg('mirror_ui', {
+      open,
+      title,
+      bodyHtml,
+      actorName: cur ? cur.name : '相手'
+    });
+  }
+
+  function syncMirrorSnapshot() {
+    if (!onlineMode || !isMyTurn() || isViewingPrivateModal) return;
+    if ($('modal-backdrop').classList.contains('hidden')) return;
+    broadcastMirrorUI(true, $('modal-title').textContent, $('modal-body').innerHTML);
+  }
+
+  function broadcastMirrorTick(prefix, idx, total, winIdx = -1) {
+    if (!onlineMode || !isMyTurn()) return;
+    sendNetMsg('mirror_tick', { prefix, idx, total, winIdx });
+  }
+
+  function openModal({ title, bodyHtml, footerHtml = '', closable = false, onClose = null, privateModal = false }) {
+    isViewingPrivateModal = !!privateModal;
+    isSpectatorModalOpen = false;
+    $('modal-dialog').classList.remove('spectator-mode');
     $('modal-title').textContent = title;
     $('modal-body').innerHTML = bodyHtml;
     $('modal-footer').innerHTML = footerHtml;
@@ -62,10 +96,49 @@
       if (onClose) onClose();
     };
     $('modal-backdrop').classList.remove('hidden');
+
+    if (onlineMode && isMyTurn() && !privateModal) {
+      broadcastMirrorUI(true, title, bodyHtml);
+    }
+  }
+
+  function showSpectatorModal(payload) {
+    if (isMyTurn() || isViewingPrivateModal) return;
+    if (!payload.open) {
+      if (isSpectatorModalOpen) {
+        isSpectatorModalOpen = false;
+        $('modal-dialog').classList.remove('spectator-mode');
+        $('modal-backdrop').classList.add('hidden');
+      }
+      return;
+    }
+    isSpectatorModalOpen = true;
+    $('modal-dialog').classList.add('spectator-mode');
+    $('modal-title').innerHTML = `<span class="spectator-badge">👀 ${payload.actorName}の画面</span>${payload.title}`;
+    $('modal-body').innerHTML = payload.bodyHtml;
+    $('modal-footer').innerHTML = `<span style="font-size:12px;font-weight:800;color:#64748b;margin-right:auto;">👀 ${payload.actorName}が操作中…（見る専用）</span><button id="btn-spec-hide" class="btn btn-secondary btn-sm">地図を見る</button>`;
+    const closeBtn = $('modal-close');
+    closeBtn.classList.remove('hidden');
+    const hideSpec = () => {
+      AUDIO.playClick();
+      isSpectatorModalOpen = false;
+      $('modal-dialog').classList.remove('spectator-mode');
+      $('modal-backdrop').classList.add('hidden');
+    };
+    closeBtn.onclick = hideSpec;
+    $('btn-spec-hide').onclick = hideSpec;
+    $('modal-backdrop').classList.remove('hidden');
   }
 
   function closeModal() {
+    const wasPublicMyTurn = onlineMode && isMyTurn() && !isViewingPrivateModal && !isSpectatorModalOpen;
+    isViewingPrivateModal = false;
+    isSpectatorModalOpen = false;
+    $('modal-dialog').classList.remove('spectator-mode');
     $('modal-backdrop').classList.add('hidden');
+    if (wasPublicMyTurn) {
+      broadcastMirrorUI(false);
+    }
   }
 
   function showBanner(text) {
@@ -252,12 +325,48 @@
       if (type === 'global_event') {
         if (NET.isHost()) NET.broadcast('global_event', payload, fromCid);
         // Never overwrite an active interactive modal (prevents quiz/turn deadlocks!)
-        const modalOpen = !$('modal-backdrop').classList.contains('hidden');
+        const modalOpen = !$('modal-backdrop').classList.contains('hidden') && !isSpectatorModalOpen;
         if (modalOpen) {
           playGlobalSound(payload.sound);
           showBanner(`${payload.icon} ${payload.title}`);
         } else {
           showGlobalEventBroadcastModal(payload);
+        }
+        return;
+      }
+
+      if (type === 'mirror_ui') {
+        if (NET.isHost()) NET.broadcast('mirror_ui', payload, fromCid);
+        showSpectatorModal(payload);
+        return;
+      }
+
+      if (type === 'mirror_tick') {
+        if (NET.isHost()) NET.broadcast('mirror_tick', payload, fromCid);
+        if (isSpectatorModalOpen) {
+          const { prefix, idx, total, winIdx } = payload;
+          for (let i = 0; i < total; i++) {
+            const el = $(`${prefix}${i}`);
+            if (el) el.classList.toggle('active', i === idx);
+          }
+          if (winIdx >= 0) {
+            const winEl = $(`${prefix}${winIdx}`);
+            if (winEl) { winEl.classList.remove('active'); winEl.classList.add('winner'); }
+            AUDIO.playFanfare();
+          } else {
+            AUDIO.playTick();
+          }
+        }
+        return;
+      }
+
+      if (type === 'dice_anim') {
+        if (NET.isHost()) NET.broadcast('dice_anim', payload, fromCid);
+        if (!isMyTurn()) {
+          showBanner(`🎲 ${payload.actorName}がサイコロをふったよ！`);
+          playDiceRollAnimation(payload.rolls, payload.sum, () => {
+            showBanner(`🎲 ${payload.actorName}は ${payload.sum}マス進む！行き先をえらんでいます…`);
+          });
         }
         return;
       }
@@ -997,24 +1106,14 @@
     return `<div class="dice-cube ${extraClass}">${pips}</div>`;
   }
 
-  function handleRollDice(baseDiceCount) {
-    const st = ENGINE.getState();
-    const p = ENGINE.getCurrentPlayer();
-    if (!p || !isMyTurn() || st.phase !== 'ready') return;
-
-    const diceCount = baseDiceCount + (st.extraDiceThisTurn || 0);
-    st.extraDiceThisTurn = 0;
-    st.phase = 'rolling';
-    updateHUD();
-    showBanner('🎲 サイコロがまわっているよ…！');
-
-    const { rolls, sum } = ENGINE.rollDice(diceCount);
+  function playDiceRollAnimation(rolls, sum, onComplete) {
+    const diceCount = rolls.length;
     const overlay = $('dice-overlay');
     overlay.classList.remove('hidden');
 
     const landed = new Array(diceCount).fill(false);
     let tickCount = 0;
-    const stopBase = 12; // ~780ms before first die lands
+    const stopBase = 12;
 
     const iv = setInterval(() => {
       tickCount++;
@@ -1046,21 +1145,41 @@
           <div class="dice-row">${rowHtml}</div>
           <div class="dice-total-badge">🎉 ${sum}マス進む！！</div>
         `;
-
         setTimeout(() => {
           overlay.classList.add('hidden');
-          const paths = BOARD.findReachablePaths(p.nodeId, sum);
-          currentReachable = paths;
-          st.phase = 'choosing_move';
-          MAP.setReachable(paths);
-          updateHUD();
-
-          const diceStr = rolls.map(r => `[${r}]`).join(' + ');
-          showBanner(`🎲 ${diceStr} ＝ ${sum}マス進む！光っているマスをクリックしてね！`);
-          MAP.focusNode(p.nodeId, 0.56);
+          if (onComplete) onComplete();
         }, 780);
       }
     }, 65);
+  }
+
+  function handleRollDice(baseDiceCount) {
+    const st = ENGINE.getState();
+    const p = ENGINE.getCurrentPlayer();
+    if (!p || !isMyTurn() || st.phase !== 'ready') return;
+
+    const diceCount = baseDiceCount + (st.extraDiceThisTurn || 0);
+    st.extraDiceThisTurn = 0;
+    st.phase = 'rolling';
+    updateHUD();
+    showBanner('🎲 サイコロがまわっているよ…！');
+
+    const { rolls, sum } = ENGINE.rollDice(diceCount);
+    if (onlineMode) {
+      sendNetMsg('dice_anim', { rolls, sum, actorName: p.name });
+    }
+
+    playDiceRollAnimation(rolls, sum, () => {
+      const paths = BOARD.findReachablePaths(p.nodeId, sum);
+      currentReachable = paths;
+      st.phase = 'choosing_move';
+      MAP.setReachable(paths);
+      updateHUD();
+
+      const diceStr = rolls.map(r => `[${r}]`).join(' + ');
+      showBanner(`🎲 ${diceStr} ＝ ${sum}マス進む！光っているマスをクリックしてね！`);
+      MAP.focusNode(p.nodeId, 0.56);
+    });
   }
 
   function handleMapNodeClick(nodeId) {
@@ -1495,7 +1614,8 @@
       footerHtml: `
         <button id="btn-in-trade-no" class="btn btn-secondary">❌ ことわる</button>
         <button id="btn-in-trade-yes" class="btn btn-green btn-lg">⭕ 交換する！</button>
-      `
+      `,
+      privateModal: true
     });
 
     const reply = (accepted) => {
@@ -1564,6 +1684,7 @@
         if (el) el.classList.toggle('active', i === idx);
       }
       AUDIO.playTick();
+      broadcastMirrorTick('rslot-', idx, slots.length, step >= totalSteps ? winIdx : -1);
 
       if (step >= totalSteps) {
         const winEl = $(`rslot-${winIdx}`);
@@ -1590,6 +1711,7 @@
           `;
         }
         pushStateToNetwork();
+        syncMirrorSnapshot();
         updateHUD();
         const okBtn = $('btn-roulette-ok');
         okBtn.classList.remove('hidden');
@@ -1651,6 +1773,7 @@
         if (el) el.classList.toggle('active', i === idx);
       }
       AUDIO.playTick();
+      broadcastMirrorTick('mslot-', idx, amounts.length, step >= totalSteps ? winIdx : -1);
 
       if (step >= totalSteps) {
         const el = $(`mslot-${winIdx}`);
@@ -1673,6 +1796,7 @@
           ENGINE.addLog(`❤️ ${player.name}が赤マスで -${amt.toLocaleString()}G`);
         }
         pushStateToNetwork();
+        syncMirrorSnapshot();
         updateHUD();
         const ok = $('btn-money-ok');
         ok.classList.remove('hidden');
@@ -1833,6 +1957,7 @@
         }
 
         pushStateToNetwork();
+        syncMirrorSnapshot();
         updateHUD();
         const nextBtn = $('btn-quiz-next');
         nextBtn.classList.remove('hidden');
@@ -2300,7 +2425,8 @@
           </div>
         `,
         footerHtml: `<button id="btn-dex-close" class="btn btn-secondary">とじる</button>`,
-        closable: true
+        closable: true,
+        privateModal: true
       });
 
       $('btn-dex-close').onclick = () => { AUDIO.playClick(); closeModal(); };
@@ -2366,7 +2492,8 @@
         </div>
       `,
       footerHtml: `<button id="btn-pet-close" class="btn btn-secondary">とじる</button>`,
-      closable: true
+      closable: true,
+      privateModal: true
     });
     $('btn-pet-close').onclick = () => { AUDIO.playClick(); closeModal(); };
   }
@@ -2409,7 +2536,8 @@
           </div>
         `,
         footerHtml: `<button id="btn-sl-close" class="btn btn-secondary">とじる</button>`,
-        closable: true
+        closable: true,
+        privateModal: true
       });
 
       $('btn-sl-close').onclick = () => { AUDIO.playClick(); closeModal(); };

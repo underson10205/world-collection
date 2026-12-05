@@ -1073,3 +1073,22 @@ body {
   60%  { transform: scale(0.94); }
   100% { transform: scale(1); }
 }
+
+/* ================= SPECTATOR MIRROR MODE ================= */
+.modal-dialog.spectator-mode .modal-header {
+  background: linear-gradient(90deg, #0284c7, #6366f1);
+}
+.modal-dialog.spectator-mode .modal-body {
+  pointer-events: none;
+  opacity: 0.96;
+}
+.spectator-badge {
+  display: inline-block;
+  background: rgba(255, 255, 255, 0.22);
+  color: #fef08a;
+  font-size: 12px;
+  font-weight: 900;
+  padding: 2px 10px;
+  border-radius: 999px;
+  margin-right: 8px;
+}
