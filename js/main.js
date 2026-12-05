@@ -365,12 +365,13 @@
         if (isSpectatorModalOpen) {
           const drum = $('lottery-drum');
           if (drum) drum.innerHTML = payload.html;
-          if (payload.done) {
-            if (payload.won) AUDIO.playFanfare();
-            else AUDIO.playLose();
-          } else {
-            AUDIO.playTick();
-          }
+        }
+        if (payload.done) {
+          if (payload.bannerText) showBanner(payload.bannerText);
+          if (payload.won) AUDIO.playFanfare();
+          else AUDIO.playLose();
+        } else if (isSpectatorModalOpen) {
+          AUDIO.playTick();
         }
         return;
       }
@@ -2044,6 +2045,7 @@
     const shop = ENGINE.generateCityShop(cityNode, player);
     let activeTab = 'cards';
     let lotteryBusy = false;
+    let lastLotteryHtml = '🎰 運だめしに挑戦！';
 
     function renderCity() {
       const regInfo = DATA.getRegionInfo(cityNode.region);
@@ -2094,7 +2096,7 @@
           <div class="lottery-box">
             <div style="font-size:20px;font-weight:900;color:#b45309;">🎟️ ワールドジャンボ宝くじ</div>
             <div style="font-size:13px;font-weight:700;color:#78350f;margin-top:4px;">1回 ${IP.LOTTERY_PRICE.toLocaleString()}G（このターンあと ${left}回 ひけるよ！）</div>
-            <div class="lottery-drum" id="lottery-drum">🎰 運だめしに挑戦！</div>
+            <div class="lottery-drum" id="lottery-drum">${lastLotteryHtml}</div>
             <button id="btn-draw-lottery" class="btn btn-gold btn-lg" ${left <= 0 || player.money < IP.LOTTERY_PRICE ? 'disabled' : ''}>
               🎟️ 宝くじをひく！（${IP.LOTTERY_PRICE.toLocaleString()}G）
             </button>
@@ -2260,18 +2262,25 @@
                 player.money += result.prize;
                 player.stats.lotteryWins++;
                 AUDIO.playFanfare();
-                ENGINE.addLog(`🎟️ ${player.name}が宝くじで${result.rank}(${result.prize.toLocaleString()}G)当選！`);
+                ENGINE.addLog(`🎟️ ${player.name}が宝くじで${result.rank}（${result.prize.toLocaleString()}G）当選！`);
               } else {
                 AUDIO.playLose();
+                ENGINE.addLog(`🎟️ ${player.name}の宝くじは「はずれ」だった…`);
               }
               const resHtml = `<span style="color:${result.color};font-size:22px;">${result.msg}</span>`;
+              const bannerText = result.prize > 0
+                ? `🎟️ ${player.name}が宝くじで【${result.rank}】${result.prize.toLocaleString()}G 当選！！`
+                : `🎟️ ${player.name}の宝くじは「はずれ」でした…`;
+              lastLotteryHtml = resHtml;
               drum.innerHTML = resHtml;
               lotteryBusy = false;
-              if (onlineMode && isMyTurn()) sendNetMsg('mirror_lottery', { html: resHtml, done: true, won: result.prize > 0 });
+              if (onlineMode && isMyTurn()) {
+                sendNetMsg('mirror_lottery', { html: resHtml, done: true, won: result.prize > 0, bannerText });
+              }
               pushStateToNetwork();
               syncMirrorSnapshot();
               updateHUD();
-              setTimeout(() => renderCity(), 1400);
+              setTimeout(() => renderCity(), 1800);
             }
           }, 80);
         };
