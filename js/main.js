@@ -2073,7 +2073,7 @@
       } else if (activeTab === 'items') {
         contentHtml = `
           <div class="shop-grid">
-            ${IP.ITEM_LIST.map(it => `
+            ${IP.ITEM_LIST.filter(it => it.shoppable !== false).map(it => `
               <div class="shop-card">
                 <div class="shop-card-top">
                   <div class="shop-icon">${it.icon}</div>

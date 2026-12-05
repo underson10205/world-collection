@@ -38,8 +38,9 @@ window.WC_ITEMS_PETS = (() => {
       icon: '🛫',
       color: '#0ea5e9',
       price: 6000,
+      shoppable: false,
       kind: 'warp',
-      desc: '世界の好きな主要都市へ、今すぐワープできる！'
+      desc: '世界の好きな主要都市へ、今すぐワープできる！（お店では買えないレアカード！）'
     },
     hint_glasses: {
       id: 'hint_glasses',
